@@ -1,0 +1,145 @@
+/* Responsive M3 Scaffold & Typography Utility Classes */
+
+.m3-scaffold {
+  display: flex;
+  min-height: 100vh;
+  width: 100%;
+  max-width: 100%;
+  background-color: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
+}
+
+.m3-scaffold__nav {
+  flex-shrink: 0;
+}
+
+.m3-scaffold__body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.m3-scaffold__workspace {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.m3-scaffold__main {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 20px 24px;
+}
+
+.m3-scaffold--has-bottom-bar .m3-scaffold__main {
+  padding-bottom: 96px;
+}
+
+.m3-scaffold__bottom {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 30;
+}
+
+@media (max-width: 599px) {
+  .m3-scaffold__main {
+    padding: 16px 12px;
+  }
+}
+
+/* Theme Controls & Seed Swatches */
+.m3-theme-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.m3-theme-controls--compact {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.m3-theme-controls__section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.m3-theme-controls__label {
+  font: var(--md-sys-typescale-label-large);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.m3-seed-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 12px;
+}
+
+.m3-seed-swatch {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--md-sys-shape-corner-medium);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background-color: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
+    background-color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard);
+}
+
+.m3-seed-swatch--active {
+  border-color: var(--md-sys-color-primary);
+  background-color: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+}
+
+.m3-seed-swatch__dot {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--md-sys-shape-corner-full);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  flex-shrink: 0;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25);
+}
+
+.m3-seed-swatch__meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.m3-seed-swatch__name {
+  font: var(--md-sys-typescale-title-small);
+}
+
+.m3-seed-swatch__hex {
+  font-family: var(--md-ref-typeface-mono);
+  font-size: 0.75rem;
+  opacity: 0.8;
+}
+
+/* Typography Utilities */
+.m3-type-headline-medium { font: var(--md-sys-typescale-headline-medium); margin: 0; }
+.m3-type-headline-small { font: var(--md-sys-typescale-headline-small); margin: 0; }
+.m3-type-title-large { font: var(--md-sys-typescale-title-large); margin: 0; }
+.m3-type-title-medium { font: var(--md-sys-typescale-title-medium); margin: 0; }
+.m3-type-title-small { font: var(--md-sys-typescale-title-small); margin: 0; }
+.m3-type-body-large { font: var(--md-sys-typescale-body-large); }
+.m3-type-body-medium { font: var(--md-sys-typescale-body-medium); }
+.m3-type-body-small { font: var(--md-sys-typescale-body-small); color: var(--md-sys-color-on-surface-variant); }
+.m3-type-label-large { font: var(--md-sys-typescale-label-large); }
+.m3-type-label-medium { font: var(--md-sys-typescale-label-medium); }
+.m3-type-label-small { font: var(--md-sys-typescale-label-small); }

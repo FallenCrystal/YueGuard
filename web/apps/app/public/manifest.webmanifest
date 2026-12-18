@@ -1,0 +1,18 @@
+{
+  "name": "YueGuard — 月宝守护",
+  "short_name": "YueGuard",
+  "description": "Unified Guardian & Guarded Material Design 3 App",
+  "start_url": "/app/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#4355B9",
+  "background_color": "#FEF7FF",
+  "icons": [
+    {
+      "src": "/app/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

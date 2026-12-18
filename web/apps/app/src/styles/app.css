@@ -1,0 +1,420 @@
+/* Surface A — Unified Guardian + Guarded Material Design 3 App Styles */
+/* 100% token-driven (--md-sys-*); zero static theme hex color maps. */
+
+.yg-page-container {
+  width: 100%;
+  max-width: 1120px;
+  min-width: 0;
+  margin: 0 auto;
+  box-sizing: border-box;
+}
+
+.yg-stack-xs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.yg-stack-sm {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.yg-stack-md {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.yg-stack-lg {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.yg-row-gap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.yg-row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.yg-row-end {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.yg-row-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.yg-align-end {
+  align-items: flex-end;
+}
+
+.yg-wrap-gap {
+  flex-wrap: wrap;
+}
+
+.yg-flex-1 {
+  flex: 1 1 200px;
+}
+
+.yg-minw0 {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.yg-break {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.yg-nowrap {
+  white-space: nowrap;
+}
+
+.yg-shrink-0 {
+  flex-shrink: 0;
+}
+
+.yg-label-strong {
+  font-weight: 500;
+  color: var(--md-sys-color-on-surface);
+}
+
+.yg-capitalize {
+  text-transform: capitalize;
+}
+
+.yg-muted {
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+/* Defensive containment for long unbroken labels inside M3Select and M3Dialog */
+.m3-select__box,
+.m3-select__control {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.m3-select__control {
+  text-overflow: ellipsis;
+}
+
+.yg-text-center {
+  text-align: center;
+}
+
+.yg-center-pad {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 40px 16px;
+}
+
+/* Auth & Role Chooser layouts */
+
+.yg-auth-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
+  max-width: 100%;
+  overflow-x: clip;
+}
+
+.yg-auth-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  background: var(--md-sys-color-surface-container-low);
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.yg-auth-center {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+}
+
+.yg-auth-card {
+  width: 100%;
+  max-width: 460px;
+}
+
+.yg-mode-center {
+  flex: 1;
+  width: 100%;
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 32px 16px;
+  justify-content: center;
+}
+
+.yg-mode-tile {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-width: 0;
+}
+
+.yg-mode-icon {
+  width: 56px;
+  height: 56px;
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Responsive grids */
+
+.yg-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+}
+
+.yg-kpi-value {
+  margin-top: 4px;
+  color: var(--md-sys-color-on-surface);
+}
+
+.yg-device-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
+}
+
+.yg-device-card {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.yg-two-col-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  width: 100%;
+  min-width: 0;
+}
+
+.yg-form-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+}
+
+.yg-diag-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 8px 16px;
+  min-width: 0;
+}
+
+.yg-chip-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.yg-quota-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.yg-inventory-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.yg-inventory-row:last-child {
+  border-bottom: none;
+}
+
+.yg-category-select {
+  min-width: 148px;
+  max-width: 100%;
+}
+
+.yg-unlock-decision-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.yg-unlock-minutes-input {
+  width: 140px;
+  max-width: 100%;
+}
+
+.yg-inline-sec-input {
+  width: 112px;
+  max-width: 100%;
+}
+
+/* QR Code & Pairing / Offline Unlock Code Hero */
+
+.yg-qr-center {
+  display: flex;
+  justify-content: center;
+}
+
+.yg-qr-frame {
+  padding: 8px;
+  border-radius: var(--md-sys-shape-corner-medium);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-lowest);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+}
+
+.yg-qr-frame svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.yg-code-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 14px 16px;
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  text-align: center;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.yg-mono-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 1.5rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+.yg-module-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.yg-ext-event-box {
+  padding-top: 12px;
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.yg-admin-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 8px 16px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+  font: var(--md-sys-typescale-label-large);
+  text-decoration: none;
+}
+
+.yg-admin-link:hover {
+  filter: brightness(0.96);
+}
+
+/* Mobile Floating Action Button & Snackbar spacing above 80px M3NavigationBar */
+
+.yg-mobile-fab {
+  position: fixed;
+  right: 16px;
+  bottom: 96px;
+  z-index: 40;
+}
+
+@media (max-width: 760px) {
+  .yg-two-col-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 599px) {
+  .yg-form-grid-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .yg-device-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .yg-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  /* Keep snackbar cleanly above BOTH the 80px M3NavigationBar AND the 56px mobile FAB (bottom: 96px) */
+  .m3-snackbar-host {
+    bottom: 164px;
+  }
+  .m3-dialog .m3-btn--full-width {
+    white-space: normal;
+    text-align: center;
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+}

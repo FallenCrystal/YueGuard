@@ -1,0 +1,62 @@
+import React from 'react';
+import { M3Icon } from '../../icons/M3Icon.tsx';
+import { M3Badge } from '../communication/M3Badge.tsx';
+import type { M3NavItem } from './M3TopAppBar.tsx';
+
+export interface M3NavigationBarProps {
+  items: readonly M3NavItem[];
+  activeKey: string;
+  onSelect: (key: string) => void;
+  ariaLabel?: string;
+  className?: string;
+}
+
+export function M3NavigationBar({
+  items,
+  activeKey,
+  onSelect,
+  ariaLabel = 'Primary navigation',
+  className,
+}: M3NavigationBarProps): React.JSX.Element {
+  return (
+    <nav
+      aria-label={ariaLabel}
+      className={['m3-nav-bar', className ?? ''].filter(Boolean).join(' ')}
+    >
+      {items.map((item) => {
+        const active = item.key === activeKey;
+        const showBadge =
+          typeof item.badge === 'number' ? item.badge > 0 : Boolean(item.badge);
+        return (
+          <button
+            key={item.key}
+            type="button"
+            disabled={item.disabled}
+            aria-current={active ? 'page' : undefined}
+            className={[
+              'm3-nav-bar__item',
+              active ? 'm3-nav-bar__item--active' : '',
+            ]
+              .filter(Boolean)
+              .join(' ')}
+            onClick={() => onSelect(item.key)}
+          >
+            <span className="m3-nav-bar__indicator m3-state-layer">
+              <M3Icon name={item.icon} size={24} filled={active} />
+              {showBadge && (
+                <span className="m3-nav-bar__badge">
+                  {typeof item.badge === 'number' ? (
+                    <M3Badge count={item.badge} />
+                  ) : (
+                    <M3Badge dot />
+                  )}
+                </span>
+              )}
+            </span>
+            <span className="m3-nav-bar__label">{item.label}</span>
+          </button>
+        );
+      })}
+    </nav>
+  );
+}
