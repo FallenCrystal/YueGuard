@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">YueGuard</string>
+    <string name="accessibility_service_label">YueGuard Foreground Monitor</string>
+    <string name="accessibility_service_description">Event-driven foreground app detection for local usage limit enforcement. Never reads screen content.</string>
+</resources>

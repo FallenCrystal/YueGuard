@@ -1,0 +1,369 @@
+package com.yueguard.android.ui
+
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AlertsScreen(
+    uiState: AppUiState,
+    viewModel: AppViewModel,
+) {
+    var subTab by remember { mutableIntStateOf(0) } // 0 = Alerts, 1 = Unlocks & Offline Code
+    var severityFilter by remember { mutableStateOf("all") }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        TabRow(selectedTabIndex = subTab) {
+            Tab(
+                selected = subTab == 0,
+                onClick = { subTab = 0 },
+                text = { Text("Alerts (${uiState.unacknowledgedAlertCount})") },
+            )
+            Tab(
+                selected = subTab == 1,
+                onClick = { subTab = 1 },
+                text = { Text("Unlocks & Offline Code") },
+            )
+        }
+
+        if (subTab == 0) {
+            val filteredAlerts = remember(uiState.alerts, severityFilter) {
+                if (severityFilter == "all") uiState.alerts else uiState.alerts.filter { it.severity == severityFilter }
+            }
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        listOf("all", "critical", "warning", "info").forEach { sev ->
+                            FilterChip(
+                                selected = severityFilter == sev,
+                                onClick = { severityFilter = sev },
+                                label = { Text(sev.replaceFirstChar { it.uppercase() }) },
+                            )
+                        }
+                        if (uiState.unacknowledgedAlertCount > 0) {
+                            TextButton(onClick = { viewModel.acknowledgeAllAlerts() }) {
+                                Text("Ack All")
+                            }
+                        }
+                    }
+                }
+
+                if (filteredAlerts.isEmpty()) {
+                    item {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        ) {
+                            Text(
+                                text = "No alerts matching filter.",
+                                modifier = Modifier.padding(18.dp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                } else {
+                    items(filteredAlerts, key = { it.canonicalId }) { alert ->
+                        val statusColors = LocalYueGuardStatusColors.current
+                        val container = when (alert.severity) {
+                            "critical" -> MaterialTheme.colorScheme.errorContainer
+                            "warning" -> statusColors.warningContainer
+                            else -> MaterialTheme.colorScheme.surfaceContainerLow
+                        }
+                        val contentColor = when (alert.severity) {
+                            "critical" -> MaterialTheme.colorScheme.onErrorContainer
+                            "warning" -> statusColors.onWarningContainer
+                            else -> MaterialTheme.colorScheme.onSurface
+                        }
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = container),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = alert.title.ifBlank { alert.alertType },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = contentColor,
+                                    )
+                                    Text(
+                                        text = alert.severity.uppercase(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = contentColor,
+                                    )
+                                }
+                                Text(
+                                    text = alert.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = contentColor,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "${alert.moduleId} • ${alert.occurredAt}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = contentColor.copy(alpha = 0.8f),
+                                    )
+                                    if (alert.acknowledgedAt == null) {
+                                        TextButton(onClick = { viewModel.acknowledgeAlert(alert.canonicalId) }) {
+                                            Text("Acknowledge")
+                                        }
+                                    } else {
+                                        Text(
+                                            text = "Acknowledged",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = contentColor.copy(alpha = 0.7f),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            UnlocksAndOfflineCodeTab(uiState, viewModel)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun UnlocksAndOfflineCodeTab(
+    uiState: AppUiState,
+    viewModel: AppViewModel,
+) {
+    var selectedBucket by remember { mutableIntStateOf(15) }
+    var targetDeviceId by remember(uiState.devices, uiState.selectedDeviceId) {
+        mutableStateOf(uiState.selectedDeviceId ?: uiState.devices.firstOrNull()?.id.orEmpty())
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // Offline 8-Digit HMAC Code Generator
+        item {
+            ElevatedCard(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "8-Digit Offline Unlock Code Generator",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "Works even when the Guarded device has zero internet connection.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (uiState.devices.isNotEmpty()) {
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            items(uiState.devices, key = { it.id }) { dev ->
+                                FilterChip(
+                                    selected = targetDeviceId == dev.id,
+                                    onClick = { targetDeviceId = dev.id },
+                                    label = { Text(dev.canonicalName) },
+                                )
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(15, 30, 60).forEach { mins ->
+                            FilterChip(
+                                selected = selectedBucket == mins,
+                                onClick = { selectedBucket = mins },
+                                label = { Text("${mins} min") },
+                            )
+                        }
+                    }
+                    Button(
+                        enabled = targetDeviceId.isNotBlank(),
+                        onClick = { viewModel.generateOfflineUnlockCode(targetDeviceId, selectedBucket) },
+                    ) {
+                        Text("Generate 8-Digit Code")
+                    }
+
+                    val codeResp = uiState.latestOfflineCode
+                    if (codeResp != null) {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text(
+                                    text = codeResp.code.chunked(4).joinToString(" "),
+                                    style = MaterialTheme.typography.headlineMedium,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                                Text(
+                                    text = "${codeResp.durationBucketMin}m grant • Valid until ${codeResp.validUntil}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pending Extra-Time Unlock Requests
+        item {
+            Text(
+                text = "Extra-Time Requests",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+
+        if (uiState.unlockRequests.isEmpty()) {
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                ) {
+                    Text(
+                        text = "No unlock requests yet.",
+                        modifier = Modifier.padding(16.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        } else {
+            items(uiState.unlockRequests, key = { it.id }) { req ->
+                var grantMin by remember(req.id) { mutableIntStateOf(((req.requestedSec / 60L).toInt()).coerceIn(5, 60)) }
+                var overrideHard by remember(req.id) { mutableStateOf(false) }
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(req.packageId, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text(req.status.uppercase(), style = MaterialTheme.typography.labelMedium)
+                        }
+                        if (req.reason.isNotBlank()) {
+                            Text(
+                                text = "Reason: ${req.reason}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (req.status == "pending") {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(15, 30, 60).forEach { mins ->
+                                    FilterChip(
+                                        selected = grantMin == mins,
+                                        onClick = { grantMin = mins },
+                                        label = { Text("${mins}m") },
+                                    )
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = overrideHard, onCheckedChange = { overrideHard = it })
+                                Text("Override hard app_block", style = MaterialTheme.typography.bodySmall)
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        viewModel.decideUnlockRequest(
+                                            requestId = req.id,
+                                            approve = true,
+                                            grantedSec = grantMin * 60L,
+                                            overrideHardBlock = overrideHard,
+                                        )
+                                    },
+                                ) {
+                                    Text("Approve (${grantMin}m)")
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.decideUnlockRequest(req.id, approve = false) },
+                                ) {
+                                    Text("Deny")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
