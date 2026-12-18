@@ -1,0 +1,58 @@
+# Agent coordination metadata (never commit)
+.agents/
+
+# Go binaries, coverage, and test outputs
+backend/bin/
+*.exe
+*.out
+coverage.html
+
+# SQLite databases & local data
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+data/
+
+# Node / pnpm / Vite web builds
+web/node_modules/
+web/**/node_modules/
+web/**/dist/
+web/**/.vite/
+web/**/coverage/
+*.tsbuildinfo
+
+# Embedded Web UI build outputs synced from web/apps/{app,admin}/dist during build
+backend/internal/webui/dist/app/*
+!backend/internal/webui/dist/app/.gitkeep
+backend/internal/webui/dist/admin/*
+!backend/internal/webui/dist/admin/.gitkeep
+
+# Android / Gradle
+android/.gradle/
+android/**/build/
+android/local.properties
+android/.idea/
+*.iml
+*.apk
+*.aab
+
+# Python / Pytest / Playwright E2E
+tests/e2e/.venv/
+.pytest_cache/
+**/__pycache__/
+*.pyc
+test-results/
+playwright-report/
+
+# Environment & OS/Editor files
+.env
+.env.local
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.tmp
