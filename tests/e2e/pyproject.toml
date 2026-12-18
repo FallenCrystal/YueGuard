@@ -1,0 +1,15 @@
+[tool.pytest.ini_options]
+minversion = "8.0"
+pythonpath = ["."]
+testpaths = ["tier1", "tier2", "tier3", "tier4"]
+addopts = ["--strict-markers", "--strict-config", "-ra"]
+markers = [
+  "self_test: Harness self-verification tests (no YueGuard binaries required)",
+  "tier1: Tier 1 single-feature core functionality tests (F01-F15)",
+  "tier2: Tier 2 boundary, negative, security, and error-handling tests (F01-F15)",
+  "tier3: Tier 3 pairwise cross-feature interaction tests",
+  "tier4: Tier 4 end-to-end real-world application scenarios",
+  "ui: Playwright Chromium Material Design 3 UI tests",
+  "android: Native Android Gradle/aapt2 build and unit test verification",
+  "slow: Tests exercising real-time timeouts or Gradle builds",
+]
