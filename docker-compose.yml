@@ -1,0 +1,33 @@
+services:
+  yueguard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: yueguard-server
+    restart: unless-stopped
+    ports:
+      - "${YUEGUARD_PORT:-8080}:8080"
+    environment:
+      YUEGUARD_ADDR: ":8080"
+      YUEGUARD_DB_PATH: "/data/yueguard.db"
+      YUEGUARD_JWT_SECRET: "${YUEGUARD_JWT_SECRET:-yueguard-dev-secret-change-me}"
+      YUEGUARD_HEARTBEAT_INTERVAL_SEC: "${YUEGUARD_HEARTBEAT_INTERVAL_SEC:-60}"
+      YUEGUARD_HEARTBEAT_TIMEOUT_SEC: "${YUEGUARD_HEARTBEAT_TIMEOUT_SEC:-135}"
+      YUEGUARD_GRACE_WINDOW_SEC: "${YUEGUARD_GRACE_WINDOW_SEC:-10}"
+      YUEGUARD_BATCH_FLUSH_INTERVAL_SEC: "${YUEGUARD_BATCH_FLUSH_INTERVAL_SEC:-300}"
+      YUEGUARD_BATCH_MAX_EVENTS: "${YUEGUARD_BATCH_MAX_EVENTS:-20}"
+      YUEGUARD_STANDBY_DEBOUNCE_MS: "${YUEGUARD_STANDBY_DEBOUNCE_MS:-2000}"
+      YUEGUARD_STANDBY_FLUSH_TIMEOUT_MS: "${YUEGUARD_STANDBY_FLUSH_TIMEOUT_MS:-2000}"
+      YUEGUARD_PAIRING_TTL_SEC: "${YUEGUARD_PAIRING_TTL_SEC:-600}"
+      YUEGUARD_CLOCK_SKEW_THRESHOLD_SEC: "${YUEGUARD_CLOCK_SKEW_THRESHOLD_SEC:-60}"
+      YUEGUARD_WEBHOOK_URL: "${YUEGUARD_WEBHOOK_URL:-}"
+    volumes:
+      - yueguard_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  yueguard_data:
