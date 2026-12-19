@@ -24,7 +24,8 @@ type Config struct {
 	StandbyFlushTimeoutMs int    // YUEGUARD_STANDBY_FLUSH_TIMEOUT_MS, default 2000
 	PairingTTLSec         int    // YUEGUARD_PAIRING_TTL_SEC, default 600
 	ClockSkewThresholdSec int    // YUEGUARD_CLOCK_SKEW_THRESHOLD_SEC, default 60
-	WebhookURL            string // YUEGUARD_WEBHOOK_URL, default ""
+	WebhookURL              string // YUEGUARD_WEBHOOK_URL, default ""
+	AllowPublicRegistration bool   // YUEGUARD_ALLOW_PUBLIC_REGISTRATION, default false
 
 	// Optional operational tuning
 	AccessTokenTTLSec      int    // YUEGUARD_ACCESS_TOKEN_TTL_SEC, default 3600
@@ -51,8 +52,9 @@ func Default() Config {
 		StandbyFlushTimeoutMs: 2000,
 		PairingTTLSec:         600,
 		ClockSkewThresholdSec: 60,
-		WebhookURL:            "",
-		AccessTokenTTLSec:     3600,
+		WebhookURL:              "",
+		AllowPublicRegistration: false,
+		AccessTokenTTLSec:       3600,
 		RefreshTokenTTLSec:    2592000,
 		Argon2MemoryKB:        19456,
 		LogLevel:              "info",
@@ -101,6 +103,18 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		*dst = uint32(n)
 		return nil
 	}
+	getBool := func(key string, dst *bool) error {
+		v, ok := lookup(key)
+		if !ok || strings.TrimSpace(v) == "" {
+			return nil
+		}
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid boolean for %s: %w", key, err)
+		}
+		*dst = b
+		return nil
+	}
 
 	getString("YUEGUARD_ADDR", &cfg.Addr)
 	getString("YUEGUARD_DB_PATH", &cfg.DBPath)
@@ -133,6 +147,9 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		}
 	}
 	if err := getUint32("YUEGUARD_ARGON2_MEMORY_KB", &cfg.Argon2MemoryKB); err != nil {
+		return Config{}, err
+	}
+	if err := getBool("YUEGUARD_ALLOW_PUBLIC_REGISTRATION", &cfg.AllowPublicRegistration); err != nil {
 		return Config{}, err
 	}
 

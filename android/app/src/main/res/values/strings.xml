@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">YueGuard</string>
-    <string name="accessibility_service_label">YueGuard Foreground Monitor</string>
-    <string name="accessibility_service_description">Event-driven foreground app detection for local usage limit enforcement. Never reads screen content.</string>
+    <string name="app_name">月宝守护</string>
+    <string name="accessibility_service_label">月宝守护前台应用监测</string>
+    <string name="accessibility_service_description">用于检测当前使用的应用以执行时长限制，不会读取屏幕内容。</string>
 </resources>

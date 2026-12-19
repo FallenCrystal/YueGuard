@@ -30,7 +30,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -38,32 +37,253 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.yueguard.android.engine.RuleTypes
+import com.yueguard.android.net.AlertEnvelope
+import com.yueguard.android.net.PolicyRule
 import com.yueguard.android.net.PresenceStates
+import com.yueguard.android.net.parseInstantUtcMs
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
+
+private val TIME_HH_MM: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.CHINA)
+private val DATE_MD_HH_MM: DateTimeFormatter = DateTimeFormatter.ofPattern("M月d日 HH:mm", Locale.CHINA)
+private val DATE_YMD_HH_MM: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy年M月d日 HH:mm", Locale.CHINA)
 
 fun formatDurationSec(totalSec: Long): String {
     val clamped = totalSec.coerceAtLeast(0L)
     val h = clamped / 3600L
     val m = (clamped % 3600L) / 60L
     val s = clamped % 60L
-    return if (h > 0L) {
-        String.format(Locale.US, "%dh %02dm %02ds", h, m, s)
-    } else if (m > 0L) {
-        String.format(Locale.US, "%dm %02ds", m, s)
-    } else {
-        String.format(Locale.US, "%ds", s)
+    return when {
+        h > 0L && m > 0L -> "${h}小时${m}分"
+        h > 0L -> "${h}小时"
+        m > 0L && s > 0L -> "${m}分${s}秒"
+        m > 0L -> "${m}分钟"
+        else -> "${s}秒"
     }
 }
 
 fun formatDurationMs(totalMs: Long): String {
-    val totalMin = (totalMs.coerceAtLeast(0L) / 60_000L)
+    val clamped = totalMs.coerceAtLeast(0L)
+    val totalMin = clamped / 60_000L
     val h = totalMin / 60L
     val m = totalMin % 60L
     return when {
-        h > 0L -> String.format(Locale.US, "%dh %dm", h, m)
-        totalMin > 0L -> String.format(Locale.US, "%dm", totalMin)
-        else -> String.format(Locale.US, "%ds", (totalMs.coerceAtLeast(0L) / 1000L))
+        h > 0L && m > 0L -> "${h}小时${m}分"
+        h > 0L -> "${h}小时"
+        totalMin > 0L -> "${totalMin}分钟"
+        else -> "${clamped / 1000L}秒"
     }
+}
+
+fun formatFriendlyTime(rfc3339: String?, nowMs: Long = System.currentTimeMillis()): String {
+    val tsMs = parseInstantUtcMs(rfc3339) ?: return rfc3339?.takeIf { it.isNotBlank() } ?: "—"
+    val zone = ZoneId.systemDefault()
+    val diffSec = (nowMs - tsMs) / 1000L
+    val zoned = Instant.ofEpochMilli(tsMs).atZone(zone)
+    val date = zoned.toLocalDate()
+    val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+
+    if (diffSec in 0..59) return "刚刚"
+    if (diffSec in 60..3599) return "${diffSec / 60}分钟前"
+    return when (date) {
+        today -> "今天 ${zoned.format(TIME_HH_MM)}"
+        today.minusDays(1) -> "昨天 ${zoned.format(TIME_HH_MM)}"
+        else -> if (date.year == today.year) zoned.format(DATE_MD_HH_MM) else zoned.format(DATE_YMD_HH_MM)
+    }
+}
+
+fun formatExpiryTime(rfc3339: String?, nowMs: Long = System.currentTimeMillis()): String {
+    val tsMs = parseInstantUtcMs(rfc3339) ?: return rfc3339?.takeIf { it.isNotBlank() } ?: "—"
+    val zone = ZoneId.systemDefault()
+    val zoned = Instant.ofEpochMilli(tsMs).atZone(zone)
+    val date = zoned.toLocalDate()
+    val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+    return when (date) {
+        today -> "今天 ${zoned.format(TIME_HH_MM)}"
+        today.plusDays(1) -> "明天 ${zoned.format(TIME_HH_MM)}"
+        else -> if (date.year == today.year) zoned.format(DATE_MD_HH_MM) else zoned.format(DATE_YMD_HH_MM)
+    }
+}
+
+fun formatSeverityLabel(severity: String): String = when (severity.lowercase()) {
+    "critical" -> "严重"
+    "warning" -> "警告"
+    "info" -> "通知"
+    else -> severity
+}
+
+fun formatPeriodLabel(period: String): String = when (period.lowercase()) {
+    "daily" -> "日"
+    "weekly" -> "周"
+    "monthly" -> "月"
+    else -> period
+}
+
+fun formatCategoryLabel(category: String): String = when (category.lowercase()) {
+    "games" -> "游戏"
+    "social" -> "社交"
+    "video" -> "视频"
+    "browser" -> "浏览器"
+    "communication" -> "通讯"
+    "productivity" -> "效率"
+    "education" -> "学习"
+    "other" -> "其他"
+    else -> category
+}
+
+fun formatPlatformLabel(platform: String): String = when (platform.lowercase()) {
+    "android" -> "Android"
+    "ios" -> "iOS"
+    "web" -> "网页端"
+    "linux" -> "Linux"
+    "windows" -> "Windows"
+    "macos" -> "macOS"
+    else -> platform
+}
+
+fun formatPresenceStateLabel(state: String): String = when (state) {
+    PresenceStates.ACTIVE -> "在线"
+    PresenceStates.STANDBY -> "待机"
+    PresenceStates.DISCONNECT_GRACE -> "重连中"
+    PresenceStates.INTERRUPTED_KILLED -> "已中断"
+    PresenceStates.OFFLINE_TIMEOUT -> "离线"
+    PresenceStates.PERMISSION_REVOKED -> "权限失效"
+    PresenceStates.PAUSED -> "已暂停"
+    else -> "未配对"
+}
+
+fun formatInterruptionReason(reason: String): String = when (reason.lowercase()) {
+    "grace_expired", "abrupt_disconnect" -> "连接异常中断"
+    "heartbeat_timeout" -> "长时间未响应"
+    "permission_revoked" -> "系统权限被关闭"
+    "process_killed" -> "应用被系统结束"
+    "guardian_pause" -> "已手动暂停"
+    else -> reason.ifBlank { "未知原因" }
+}
+
+fun formatExitReason(reason: String): String = when (reason.lowercase()) {
+    "user_requested" -> "用户手动关闭"
+    "user_stopped" -> "被强行停止"
+    "low_memory" -> "内存不足回收"
+    "crash", "crash_native" -> "应用崩溃"
+    "anr" -> "无响应"
+    "permission_change" -> "权限变更"
+    else -> reason
+}
+
+fun formatAlertDisplayTitle(alert: AlertEnvelope): String {
+    if (alert.title.isNotBlank() && !isRawCodeLike(alert.title)) return alert.title
+    return when (alert.alertType) {
+        "device.interrupted_killed" -> "设备守护被中断"
+        "device.offline_timeout" -> "设备离线超时"
+        "device.permission_revoked" -> "系统权限已关闭"
+        "tamper.auth_failed" -> "密码错误次数过多"
+        "tamper.clock_skew" -> "设备时间异常"
+        "app_usage.quota_warning" -> "使用时长即将达限"
+        "app_usage.quota_exceeded" -> "应用已达每日限额"
+        "app_usage.session_limit" -> "单次使用已超时"
+        "app_usage.unlock_requested" -> "收到延时申请"
+        "app_usage.soft_block_bypassed" -> "被控端跳过提醒"
+        else -> alert.title.ifBlank { "守护提醒" }
+    }
+}
+
+private fun isRawCodeLike(text: String): Boolean =
+    text.contains('_') && !text.contains(' ') && text.all { it.isLetterOrDigit() || it == '_' || it == '.' }
+
+fun formatRuleTypeLabel(ruleType: String): String = when (ruleType) {
+    RuleTypes.DAILY_QUOTA -> "每日限额"
+    RuleTypes.SESSION_LIMIT -> "单次时长"
+    RuleTypes.SCHEDULE_BLOCK -> "禁玩时段"
+    RuleTypes.APP_BLOCK -> "禁止使用"
+    RuleTypes.WHITELIST -> "白名单"
+    else -> ruleType
+}
+
+fun formatRuleActionLabel(action: String?): String = when (action?.lowercase()) {
+    "hard_block" -> "强制拦截"
+    "soft_block" -> "提醒可跳过"
+    "warn" -> "仅提醒"
+    else -> ""
+}
+
+fun formatRuleSummary(
+    rule: PolicyRule,
+    resolveAppName: (String) -> String,
+): String {
+    val payload = rule.payload
+    val targetObj = payload["target"] as? JsonObject
+    val targetType = (targetObj?.get("type") as? JsonPrimitive)?.contentOrNull.orEmpty()
+    val targetVal = (targetObj?.get("value") as? JsonPrimitive)?.contentOrNull.orEmpty()
+    val targetLabel = when (targetType) {
+        "global" -> "全部应用"
+        "category" -> "${formatCategoryLabel(targetVal)}类应用"
+        "app_group" -> "应用分组"
+        else -> if (targetVal == "*") "全部应用" else resolveAppName(targetVal)
+    }
+
+    val action = formatRuleActionLabel((payload["action"] as? JsonPrimitive)?.contentOrNull)
+    val actionSuffix = if (action.isNotBlank()) " · $action" else ""
+
+    return when (rule.ruleType) {
+        RuleTypes.DAILY_QUOTA -> {
+            val wd = (payload["weekday_limit_sec"] as? JsonPrimitive)?.longOrNull ?: 0L
+            val we = (payload["weekend_limit_sec"] as? JsonPrimitive)?.longOrNull ?: wd
+            "$targetLabel · 工作日 ${formatDurationSec(wd)} / 周末 ${formatDurationSec(we)}$actionSuffix"
+        }
+        RuleTypes.SESSION_LIMIT -> {
+            val max = (payload["max_continuous_sec"] as? JsonPrimitive)?.longOrNull ?: 0L
+            val cd = (payload["cooldown_sec"] as? JsonPrimitive)?.longOrNull ?: 0L
+            val cdPart = if (cd > 0L) "，休息 ${formatDurationSec(cd)}" else ""
+            "$targetLabel · 单次 ${formatDurationSec(max)}$cdPart$actionSuffix"
+        }
+        RuleTypes.SCHEDULE_BLOCK -> {
+            val start = (payload["start_local_time"] as? JsonPrimitive)?.contentOrNull ?: "22:00"
+            val end = (payload["end_local_time"] as? JsonPrimitive)?.contentOrNull ?: "07:00"
+            val days = (payload["days_of_week"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.intOrNull }
+                ?.sorted()
+                .orEmpty()
+            val daysLabel = when {
+                days.size >= 7 || days.isEmpty() -> "每天"
+                days == listOf(1, 2, 3, 4, 5) -> "工作日"
+                days == listOf(6, 7) -> "周末"
+                else -> days.joinToString("") {
+                    when (it) {
+                        1 -> "一"
+                        2 -> "二"
+                        3 -> "三"
+                        4 -> "四"
+                        5 -> "五"
+                        6 -> "六"
+                        else -> "日"
+                    }
+                }.let { "周$it" }
+            }
+            "$targetLabel · $daysLabel $start–$end$actionSuffix"
+        }
+        RuleTypes.APP_BLOCK -> "$targetLabel$actionSuffix"
+        RuleTypes.WHITELIST -> "$targetLabel · 始终允许"
+        else -> targetLabel
+    }
+}
+
+fun formatUnlockStatusLabel(status: String): String = when (status.lowercase()) {
+    "pending" -> "待处理"
+    "approved" -> "已同意"
+    "denied" -> "已拒绝"
+    "expired" -> "已过期"
+    else -> status
 }
 
 @Composable
@@ -101,54 +321,39 @@ fun PresenceStateBadge(state: String, modifier: Modifier = Modifier) {
     val statusColors = LocalYueGuardStatusColors.current
     val cs = MaterialTheme.colorScheme
 
-    val (bg, fg, dot, label) = when (state) {
-        PresenceStates.ACTIVE -> Quad(
+    val (bg, fg, dot) = when (state) {
+        PresenceStates.ACTIVE -> Triple(
             statusColors.activeContainer,
             statusColors.onActiveContainer,
             statusColors.active,
-            "Active",
         )
-        PresenceStates.STANDBY -> Quad(
+        PresenceStates.STANDBY -> Triple(
             statusColors.standbyContainer,
             statusColors.onStandbyContainer,
             statusColors.standby,
-            "Standby (0-Net)",
         )
-        PresenceStates.DISCONNECT_GRACE -> Quad(
+        PresenceStates.DISCONNECT_GRACE -> Triple(
             statusColors.warningContainer,
             statusColors.onWarningContainer,
             statusColors.warning,
-            "Reconnecting",
         )
-        PresenceStates.INTERRUPTED_KILLED -> Quad(
+        PresenceStates.INTERRUPTED_KILLED,
+        PresenceStates.OFFLINE_TIMEOUT,
+        PresenceStates.PERMISSION_REVOKED,
+        -> Triple(
             cs.errorContainer,
             cs.onErrorContainer,
             cs.error,
-            "Interrupted / Killed",
         )
-        PresenceStates.OFFLINE_TIMEOUT -> Quad(
-            cs.errorContainer,
-            cs.onErrorContainer,
-            cs.error,
-            "Offline Timeout",
-        )
-        PresenceStates.PERMISSION_REVOKED -> Quad(
-            cs.errorContainer,
-            cs.onErrorContainer,
-            cs.error,
-            "Permission Revoked",
-        )
-        PresenceStates.PAUSED -> Quad(
+        PresenceStates.PAUSED -> Triple(
             cs.secondaryContainer,
             cs.onSecondaryContainer,
             cs.secondary,
-            "Paused",
         )
-        else -> Quad(
+        else -> Triple(
             cs.surfaceVariant,
             cs.onSurfaceVariant,
             cs.outline,
-            "Unpaired",
         )
     }
 
@@ -168,7 +373,7 @@ fun PresenceStateBadge(state: String, modifier: Modifier = Modifier) {
                     .background(dot, CircleShape),
             )
             Text(
-                text = label,
+                text = formatPresenceStateLabel(state),
                 style = MaterialTheme.typography.labelMedium,
                 color = fg,
                 fontWeight = FontWeight.SemiBold,
@@ -176,8 +381,6 @@ fun PresenceStateBadge(state: String, modifier: Modifier = Modifier) {
         }
     }
 }
-
-private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
 @Composable
 fun HourlyUsageBarChart(
@@ -226,7 +429,7 @@ fun HourlyUsageBarChart(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            listOf("00h", "06h", "12h", "18h", "23h").forEach { lbl ->
+            listOf("00时", "06时", "12时", "18时", "23时").forEach { lbl ->
                 Text(
                     text = lbl,
                     style = MaterialTheme.typography.labelSmall,
@@ -260,7 +463,7 @@ fun PinVerificationDialog(
                 OutlinedTextField(
                     value = pin,
                     onValueChange = { if (it.length <= 12) pin = it },
-                    label = { Text("Guardian Protection PIN") },
+                    label = { Text("保护密码") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
@@ -280,12 +483,12 @@ fun PinVerificationDialog(
                 enabled = !isBusy && pin.length >= 4,
                 onClick = { onSubmitPin(pin) },
             ) {
-                Text(if (isBusy) "Verifying..." else "Verify PIN")
+                Text(if (isBusy) "验证中…" else "确认")
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Cancel")
+                Text("取消")
             }
         },
     )
@@ -300,21 +503,20 @@ fun OfflineUnlockDialog(
     var code by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("8-Digit Offline Unlock Code") },
+        title = { Text("输入临时解锁码") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Enter the 8-digit code generated by your Guardian. Verified 100% offline.",
+                    text = "请输入家长端生成的 8 位数字解锁码。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 OutlinedTextField(
                     value = code,
                     onValueChange = { input ->
-                        val digits = input.filter { it.isDigit() }.take(8)
-                        code = digits
+                        code = input.filter { it.isDigit() }.take(8)
                     },
-                    label = { Text("8-Digit Code") },
+                    label = { Text("8 位解锁码") },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.titleLarge.copy(fontFamily = FontFamily.Monospace),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -334,12 +536,12 @@ fun OfflineUnlockDialog(
                 enabled = code.length == 8,
                 onClick = { onSubmitCode(code) },
             ) {
-                Text("Unlock Offline")
+                Text("解锁")
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Cancel")
+                Text("取消")
             }
         },
     )

@@ -93,14 +93,14 @@ data class StandbyEnterResult(
 sealed class OfflineUnlockResult {
     data class Success(val durationBucketMin: Int, val grant: TemporaryGrant) : OfflineUnlockResult()
     data class Invalid(val reason: String) : OfflineUnlockResult()
-    data class AlreadyUsed(val reason: String = "Offline unlock code has already been redeemed") : OfflineUnlockResult()
+    data class AlreadyUsed(val reason: String = "该解锁码已使用过") : OfflineUnlockResult()
 }
 
 sealed class PinVerifyUiResult {
     data object Valid : PinVerifyUiResult()
     data class Invalid(val attemptsRemaining: Int) : PinVerifyUiResult()
     data class Locked(val retryAfterSec: Long, val triggeredTamper: Boolean = false) : PinVerifyUiResult()
-    data class NotConfigured(val message: String = "Guardian Protection PIN is not set") : PinVerifyUiResult()
+    data class NotConfigured(val message: String = "尚未设置保护密码") : PinVerifyUiResult()
     data class Error(val message: String) : PinVerifyUiResult()
 }
 
@@ -2038,7 +2038,7 @@ class GuardCoordinator(
         var flushJobToStart: Job? = null
         val result = synchronized(stateLock) {
             if (!credentials.paired || credentials.offlineUnlockSecret.isBlank()) {
-                return@synchronized OfflineUnlockResult.Invalid("Device is not paired")
+                return@synchronized OfflineUnlockResult.Invalid("设备尚未配对")
             }
             val verifyNowMs = nowUtcMs + serverTimeOffsetMs
             val verified = OfflineUnlockVerifier.verifyCode(
@@ -2048,7 +2048,7 @@ class GuardCoordinator(
                 nowUtcMs = verifyNowMs,
             )
             if (!verified.valid) {
-                return@synchronized OfflineUnlockResult.Invalid("Invalid or expired 8-digit unlock code")
+                return@synchronized OfflineUnlockResult.Invalid("解锁码无效或已过期")
             }
 
             val replayKey = OfflineUnlockVerifier.replayKey(verified.matchedSlot, cleanCode)

@@ -116,6 +116,7 @@ func setupHarness(t *testing.T, cfgMut func(*config.Config)) *agentTestHarness {
 	}
 
 	cfg := config.Default()
+	cfg.AllowPublicRegistration = true
 	cfg.DBPath = dbPath
 	cfg.JWTSecret = "agent-test-jwt-secret"
 	cfg.HeartbeatIntervalSec = 1

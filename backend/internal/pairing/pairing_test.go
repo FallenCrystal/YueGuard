@@ -35,6 +35,7 @@ func newPairingHarness(t *testing.T) (*http.ServeMux, store.Store, *auth.Service
 	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 	cfg := config.Default()
+	cfg.AllowPublicRegistration = true
 	cfg.Argon2MemoryKB = 4096
 
 	mw := auth.NewMiddleware(st, cfg.JWTSecret, clock)

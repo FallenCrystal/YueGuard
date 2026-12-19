@@ -81,6 +81,7 @@ type Store interface {
 	CountUnacknowledgedGroupAlerts(ctx context.Context, groupID string) (int, error)
 	AckAlert(ctx context.Context, alertID, userID string, now time.Time) (*protocol.AlertEnvelope, error)
 	AckAllGroupAlerts(ctx context.Context, groupID, userID string, now time.Time) (int, error)
+	ClearGroupAlerts(ctx context.Context, groupID string) (int, error)
 
 	// Dynamic Modules
 	ListDynamicModules(ctx context.Context) ([]DynamicModuleRecord, error)

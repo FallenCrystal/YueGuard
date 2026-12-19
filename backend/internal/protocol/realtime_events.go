@@ -11,6 +11,7 @@ const (
 	EventDevicePresenceChanged = "device.presence_changed"
 	EventAlertCreated          = "alert.created"
 	EventAlertAcknowledged     = "alert.acknowledged"
+	EventAlertCleared          = "alert.cleared"
 	EventUnlockRequestCreated  = "unlock_request.created"
 	EventUnlockRequestResolved = "unlock_request.resolved"
 	EventPolicySynced          = "policy.synced"
@@ -53,6 +54,13 @@ type AlertAcknowledgedPayload struct {
 	AcknowledgedAll bool      `json:"acknowledged_all,omitempty"`
 	AckAll          bool      `json:"ack_all,omitempty"`
 	Count           int       `json:"count,omitempty"`
+}
+
+type AlertClearedPayload struct {
+	GroupID   string    `json:"group_id"`
+	ClearedAt time.Time `json:"cleared_at"`
+	ClearedBy string    `json:"cleared_by,omitempty"`
+	Deleted   int       `json:"deleted"`
 }
 
 type UnlockRequestPayload struct {

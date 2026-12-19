@@ -87,6 +87,7 @@ func TestFullServerEndToEndWiringAndSeams(t *testing.T) {
 	}
 
 	cfg := config.Default()
+	cfg.AllowPublicRegistration = true
 	cfg.DBPath = dbPath
 	cfg.Argon2MemoryKB = 4096
 	cfg.HeartbeatIntervalSec = 1
@@ -305,6 +306,7 @@ func TestMultiTenantGroupOverviewHookSnapshotIsolation(t *testing.T) {
 	}
 
 	cfg := config.Default()
+	cfg.AllowPublicRegistration = true
 	cfg.Argon2MemoryKB = 4096
 	srv, err := server.New(ctx, cfg, st)
 	if err != nil {
@@ -463,6 +465,7 @@ func TestPreMuxRawPathTraversalGuard(t *testing.T) {
 	}
 
 	cfg := config.Default()
+	cfg.AllowPublicRegistration = true
 	cfg.Argon2MemoryKB = 4096
 	srv, err := server.New(ctx, cfg, st)
 	if err != nil {

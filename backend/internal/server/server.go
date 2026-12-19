@@ -282,11 +282,12 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	}
 
 	protocol.WriteJSON(w, httpStatus, map[string]any{
-		"status":             overallStatus,
-		"version":            ServerVersion,
-		"uptime_sec":         uptimeSec,
-		"db":                 dbStatus,
-		"registered_modules": modIDs,
+		"status":               overallStatus,
+		"version":              ServerVersion,
+		"uptime_sec":           uptimeSec,
+		"db":                   dbStatus,
+		"registered_modules":   modIDs,
+		"registration_enabled": s.cfg.AllowPublicRegistration,
 	})
 }
 

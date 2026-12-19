@@ -89,6 +89,7 @@ func TestTelemetryConcurrentDedupClockSkewAndValidation(t *testing.T) {
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 	cfg := config.Default()
+	cfg.AllowPublicRegistration = true
 	cfg.Argon2MemoryKB = 4096
 	cfg.ClockSkewThresholdSec = 60
 
@@ -281,6 +282,7 @@ func TestClockSkewCoalescedBatchesOfflineFlushAndDeduplicatedReplay(t *testing.T
 	now := time.Date(2026, 12, 18, 11, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 	cfg := config.Default()
+	cfg.AllowPublicRegistration = true
 	cfg.Argon2MemoryKB = 4096
 	cfg.ClockSkewThresholdSec = 60
 
@@ -463,6 +465,7 @@ func TestDynamicExtensionTelemetryDispatchAndDisabledIsolation(t *testing.T) {
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 	cfg := config.Default()
+	cfg.AllowPublicRegistration = true
 	cfg.Argon2MemoryKB = 4096
 
 	authSvc := auth.NewService(cfg, st, nil, nil, clock)

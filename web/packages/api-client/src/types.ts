@@ -45,6 +45,7 @@ export interface HealthResponse {
   uptime_sec: number;
   db: 'ok' | 'error' | string;
   registered_modules: string[];
+  registration_enabled?: boolean;
 }
 
 // ---- 2.2 Auth, Guard Groups & Guardian PIN ----

@@ -49,7 +49,7 @@ fun SettingsScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // Pairing Code Generator
+        // 绑定新设备
         item {
             ElevatedCard(
                 modifier = Modifier.fillMaxWidth(),
@@ -59,16 +59,16 @@ fun SettingsScreen(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("Pair New Guarded Device", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text("绑定新设备", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     OutlinedTextField(
                         value = pairingLabel,
                         onValueChange = { pairingLabel = it },
-                        label = { Text("Device Label (optional)") },
+                        label = { Text("设备备注（选填）") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Button(onClick = { viewModel.createPairingCode(pairingLabel) }) {
-                        Text("Generate Single-Use Pairing Code")
+                        Text("生成配对码")
                     }
 
                     val tok = uiState.latestPairingToken
@@ -89,12 +89,7 @@ fun SettingsScreen(
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                                 )
                                 Text(
-                                    text = "QR URI: ${tok.qrUri}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                )
-                                Text(
-                                    text = "Expires: ${tok.expiresAt}",
+                                    text = "有效期至 ${formatExpiryTime(tok.expiresAt)}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                                 )
@@ -105,7 +100,7 @@ fun SettingsScreen(
             }
         }
 
-        // Guardian Protection PIN
+        // 保护密码
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -115,12 +110,12 @@ fun SettingsScreen(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("Guardian Protection PIN", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text("保护密码", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     Text(
                         text = if (uiState.guardianGroup?.hasProtectionPin == true) {
-                            "PIN configured — gates mode switch & unpair on Guarded devices (online & offline Argon2id)."
+                            "已设置"
                         } else {
-                            "No PIN configured yet. Set a 4–12 digit PIN to protect Guarded devices."
+                            "未设置"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -128,7 +123,7 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = newPin,
                         onValueChange = { raw -> newPin = raw.filter { it in '0'..'9' }.take(12) },
-                        label = { Text("New Protection PIN (4–12 digits)") },
+                        label = { Text("新密码（4–12 位数字）") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
@@ -141,13 +136,13 @@ fun SettingsScreen(
                             newPin = ""
                         },
                     ) {
-                        Text("Save Protection PIN")
+                        Text("保存密码")
                     }
                 }
             }
         }
 
-        // Material 3 Appearance
+        // 外观主题
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -157,13 +152,17 @@ fun SettingsScreen(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("Material Design 3 Theme", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text("外观主题", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ThemeMode.entries.forEach { mode ->
+                        listOf(
+                            ThemeMode.SYSTEM to "跟随系统",
+                            ThemeMode.LIGHT to "浅色",
+                            ThemeMode.DARK to "深色",
+                        ).forEach { (mode, label) ->
                             FilterChip(
                                 selected = uiState.themeMode == mode,
                                 onClick = { viewModel.setThemeMode(mode) },
-                                label = { Text(mode.name.lowercase().replaceFirstChar { it.uppercase() }) },
+                                label = { Text(label) },
                             )
                         }
                     }
@@ -172,14 +171,7 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Android 12+ Dynamic Color", style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                text = "When off, uses Moonlight Indigo (#4355B9) M3 palette.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                        Text("动态取色", style = MaterialTheme.typography.bodyMedium)
                         Switch(
                             checked = uiState.dynamicColor,
                             onCheckedChange = { viewModel.setDynamicColor(it) },
@@ -189,7 +181,7 @@ fun SettingsScreen(
             }
         }
 
-        // Role Switch & Sign Out
+        // 账号与模式
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -199,24 +191,26 @@ fun SettingsScreen(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("Account & Device Mode", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        text = "Signed in as ${uiState.guardianUser?.email.orEmpty()} (${uiState.guardianUser?.role.orEmpty()})",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Text("账号与模式", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    if (!uiState.guardianUser?.email.isNullOrBlank()) {
+                        Text(
+                            text = uiState.guardianUser?.email.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     OutlinedButton(
                         modifier = Modifier.fillMaxWidth(),
                         onClick = { viewModel.switchToGuardedMode() },
                     ) {
-                        Text("Switch to Guarded Mode (Purges Guardian JWT)")
+                        Text("切换为被控端")
                     }
                     Button(
                         modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                         onClick = { viewModel.signOutGuardian() },
                     ) {
-                        Text("Sign Out")
+                        Text("退出登录")
                     }
                 }
             }

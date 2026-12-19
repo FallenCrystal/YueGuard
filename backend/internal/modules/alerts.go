@@ -208,7 +208,7 @@ func (d *CompositeAlertDispatcher) Dispatch(ctx context.Context, alert protocol.
 	return alert, nil
 }
 
-// AlertHandlers mounts the 3 Guardian alert REST endpoints.
+// AlertHandlers mounts the Guardian alert REST endpoints.
 type AlertHandlers struct {
 	store    store.Store
 	mw       *auth.Middleware
@@ -234,6 +234,7 @@ func (h *AlertHandlers) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/groups/{gid}/alerts", h.mw.RequireGuardian(h.handleListGroupAlerts))
 	mux.HandleFunc("POST /api/v1/alerts/{alert_id}/ack", h.mw.RequireGuardian(h.handleAckAlert))
 	mux.HandleFunc("POST /api/v1/groups/{gid}/alerts/ack-all", h.mw.RequireGuardian(h.handleAckAllGroupAlerts))
+	mux.HandleFunc("DELETE /api/v1/groups/{gid}/alerts", h.mw.RequireGuardian(h.handleClearGroupAlerts))
 }
 
 func (h *AlertHandlers) handleListGroupAlerts(w http.ResponseWriter, r *http.Request) {
@@ -352,5 +353,31 @@ func (h *AlertHandlers) handleAckAllGroupAlerts(w http.ResponseWriter, r *http.R
 	}
 	protocol.WriteJSON(w, http.StatusOK, map[string]any{
 		"acknowledged": count,
+	})
+}
+
+func (h *AlertHandlers) handleClearGroupAlerts(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	gid := r.PathValue("gid")
+	if _, err := h.mw.AuthorizeGroupMember(r.Context(), p, gid); err != nil {
+		protocol.WriteAPIError(w, err)
+		return
+	}
+
+	deleted, err := h.store.ClearGroupAlerts(r.Context(), gid)
+	if err != nil {
+		protocol.WriteError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to clear alerts")
+		return
+	}
+	if deleted > 0 && h.realtime != nil {
+		h.realtime.BroadcastGroupAndAdmin(gid, protocol.EventAlertCleared, protocol.AlertClearedPayload{
+			GroupID:   gid,
+			ClearedAt: h.clock().UTC(),
+			ClearedBy: p.UserID,
+			Deleted:   deleted,
+		})
+	}
+	protocol.WriteJSON(w, http.StatusOK, map[string]any{
+		"deleted": deleted,
 	})
 }

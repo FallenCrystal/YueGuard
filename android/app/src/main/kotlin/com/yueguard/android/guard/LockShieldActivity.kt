@@ -57,8 +57,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Material 3 Lock Shield Activity shown when local 9-tier enforcement returns
- * `HARD_BLOCK` or `SOFT_BLOCK`. Works 100% offline including 8-digit HMAC unlock.
+ * 应用限制遮罩界面：当规则触发硬拦截或软提醒时显示。
  */
 class LockShieldActivity : ComponentActivity() {
 
@@ -175,7 +174,6 @@ private fun LockShieldScreen(
     var offlineError by remember { mutableStateOf<String?>(null) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
-    // Local resumed-Activity-only countdown ticker (0 network calls)
     LaunchedEffect(initialCountdownSec) {
         remainingSec = initialCountdownSec
         while (remainingSec > 0L) {
@@ -218,7 +216,7 @@ private fun LockShieldScreen(
                     )
                     Spacer(Modifier.height(12.dp))
                     Text(
-                        text = if (isSoftBlock) "App Time Warning" else "App Blocked by YueGuard",
+                        text = if (isSoftBlock) "使用时长提醒" else "应用已限制使用",
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = onAccentContainer,
@@ -229,12 +227,6 @@ private fun LockShieldScreen(
                         text = displayName,
                         style = MaterialTheme.typography.titleLarge,
                         color = onAccentContainer,
-                        textAlign = TextAlign.Center,
-                    )
-                    Text(
-                        text = packageId,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = onAccentContainer.copy(alpha = 0.8f),
                         textAlign = TextAlign.Center,
                     )
                     Spacer(Modifier.height(16.dp))
@@ -248,7 +240,7 @@ private fun LockShieldScreen(
                     if (remainingSec > 0L) {
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = "Resets in ${formatDurationSec(remainingSec)}",
+                            text = "${formatDurationSec(remainingSec)}后恢复",
                             style = MaterialTheme.typography.titleMedium,
                             color = onAccentContainer,
                         )
@@ -279,7 +271,7 @@ private fun LockShieldScreen(
             ) {
                 Icon(Icons.Filled.Home, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.size(8.dp))
-                Text("Return Home")
+                Text("返回桌面")
             }
 
             Spacer(Modifier.height(12.dp))
@@ -288,7 +280,7 @@ private fun LockShieldScreen(
                 onClick = { showRequestDialog = true },
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("Request Extra Time")
+                Text("申请延时")
             }
 
             Spacer(Modifier.height(12.dp))
@@ -300,7 +292,7 @@ private fun LockShieldScreen(
                 },
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("Enter 8-Digit Offline Unlock Code")
+                Text("输入解锁码")
             }
 
             if (isSoftBlock) {
@@ -313,7 +305,7 @@ private fun LockShieldScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "Continue Anyway (Notifies Guardian)",
+                        text = "继续使用（将通知家长）",
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
@@ -326,7 +318,7 @@ private fun LockShieldScreen(
         var note by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showRequestDialog = false },
-            title = { Text("Request Extra Time") },
+            title = { Text("申请延时") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -334,14 +326,14 @@ private fun LockShieldScreen(
                             FilterChip(
                                 selected = selectedMin == mins,
                                 onClick = { selectedMin = mins },
-                                label = { Text("${mins}m") },
+                                label = { Text("${mins} 分钟") },
                             )
                         }
                     }
                     OutlinedTextField(
                         value = note,
                         onValueChange = { note = it },
-                        label = { Text("Reason (optional)") },
+                        label = { Text("说明（选填）") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -354,25 +346,25 @@ private fun LockShieldScreen(
                         scope.launch {
                             val coord = GuardServiceLocator.coordinator
                             if (coord == null) {
-                                statusBanner = "Guard runtime unavailable."
+                                statusBanner = "暂时无法提交申请"
                                 return@launch
                             }
                             runCatching {
                                 coord.requestExtraTime(packageId, selectedMin * 60L, note.trim())
                             }.onSuccess {
-                                statusBanner = "Request for ${selectedMin}m sent to Guardian."
-                            }.onFailure { err ->
-                                statusBanner = "Could not send request online: ${err.message}. Use an 8-digit offline code if offline."
+                                statusBanner = "已发送 ${selectedMin} 分钟延时申请"
+                            }.onFailure {
+                                statusBanner = "发送失败，请检查网络或使用解锁码"
                             }
                         }
-                    }
+                    },
                 ) {
-                    Text("Send Request")
+                    Text("发送")
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showRequestDialog = false }) {
-                    Text("Cancel")
+                    Text("取消")
                 }
             },
         )
@@ -385,7 +377,7 @@ private fun LockShieldScreen(
             onSubmitCode = { code ->
                 val coord = GuardServiceLocator.coordinator
                 if (coord == null) {
-                    offlineError = "Guard runtime unavailable"
+                    offlineError = "暂时无法验证解锁码"
                     return@OfflineUnlockDialog
                 }
                 when (val res = coord.redeemOfflineUnlockCode(code, packageId)) {
@@ -406,10 +398,10 @@ private fun LockShieldScreen(
 }
 
 private fun formatReasonLabel(reason: String, ruleType: String): String = when (reason) {
-    "daily_quota_exhausted" -> "Daily usage quota reached"
-    "session_limit_exhausted" -> "Continuous session limit reached"
-    "session_cooldown" -> "Session cooldown active"
-    "app_blocked" -> "App is blocked by Guardian policy"
-    "schedule_blocked" -> "Blocked by active schedule"
-    else -> if (ruleType == "schedule_block") "Schedule active: $reason" else reason
+    "daily_quota_exhausted" -> "今日可用时长已用完"
+    "session_limit_exhausted" -> "已达到单次使用上限"
+    "session_cooldown" -> "正在休息间隔中"
+    "app_blocked" -> "家长已禁用此应用"
+    "schedule_blocked" -> "当前处于禁玩时段"
+    else -> if (ruleType == "schedule_block") "当前处于禁玩时段" else "当前不可使用"
 }

@@ -51,11 +51,11 @@ fun GuardianShell(
                 title = {
                     Column {
                         Text(
-                            text = uiState.guardianGroup?.name?.ifBlank { "YueGuard Guardian" } ?: "YueGuard Guardian",
+                            text = uiState.guardianGroup?.name?.ifBlank { "月宝守护" } ?: "月宝守护",
                             style = MaterialTheme.typography.titleLarge,
                         )
                         Text(
-                            text = if (uiState.guardianWsConnected) "Live Stream Connected" else "Reconnecting...",
+                            text = if (uiState.guardianWsConnected) "已连接" else "正在连接…",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -63,7 +63,7 @@ fun GuardianShell(
                 },
                 actions = {
                     IconButton(onClick = { viewModel.refreshGuardianData() }) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
+                        Icon(Icons.Filled.Refresh, contentDescription = "刷新")
                     }
                 },
             )
@@ -74,7 +74,7 @@ fun GuardianShell(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
                     icon = { Icon(Icons.Filled.Home, contentDescription = null) },
-                    label = { Text("Fleet") },
+                    label = { Text("设备") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
@@ -90,19 +90,19 @@ fun GuardianShell(
                             Icon(Icons.Filled.Notifications, contentDescription = null)
                         }
                     },
-                    label = { Text("Alerts") },
+                    label = { Text("提醒") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
                     icon = { Icon(Icons.Filled.DateRange, contentDescription = null) },
-                    label = { Text("Analytics") },
+                    label = { Text("管控") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
                     icon = { Icon(Icons.Filled.Settings, contentDescription = null) },
-                    label = { Text("Settings") },
+                    label = { Text("设置") },
                 )
             }
         },
@@ -134,7 +134,7 @@ fun GuardianShell(
                         IconButton(onClick = { viewModel.clearBannerMessages() }) {
                             Icon(
                                 imageVector = Icons.Filled.Close,
-                                contentDescription = "Dismiss error",
+                                contentDescription = "关闭",
                                 tint = MaterialTheme.colorScheme.onErrorContainer,
                             )
                         }
@@ -163,7 +163,7 @@ fun GuardianShell(
                         IconButton(onClick = { viewModel.clearBannerMessages() }) {
                             Icon(
                                 imageVector = Icons.Filled.Close,
-                                contentDescription = "Dismiss status",
+                                contentDescription = "关闭",
                                 tint = MaterialTheme.colorScheme.onSecondaryContainer,
                             )
                         }

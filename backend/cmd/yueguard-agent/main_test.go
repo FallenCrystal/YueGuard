@@ -132,6 +132,7 @@ func TestRealStaticBinariesSIGKILLRecoveryAndTerminate(t *testing.T) {
 		"YUEGUARD_GRACE_WINDOW_SEC=2",
 		"YUEGUARD_STANDBY_DEBOUNCE_MS=20",
 		"YUEGUARD_STANDBY_FLUSH_TIMEOUT_MS=1000",
+		"YUEGUARD_ALLOW_PUBLIC_REGISTRATION=true",
 	)
 	if err := srvCmd.Start(); err != nil {
 		t.Fatalf("start server: %v", err)

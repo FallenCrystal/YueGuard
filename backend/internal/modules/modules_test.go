@@ -153,6 +153,7 @@ func TestRegistryCapabilitiesDynamicModulesEventsAndWebhooks(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.Argon2MemoryKB = 4096
+	cfg.AllowPublicRegistration = true
 	mw := auth.NewMiddleware(st, cfg.JWTSecret, nil)
 	authSvc := auth.NewService(cfg, st, nil, nil, nil)
 	reg := modules.NewRegistry(st, nil)
@@ -321,6 +322,47 @@ func TestRegistryCapabilitiesDynamicModulesEventsAndWebhooks(t *testing.T) {
 	if r := req("POST", "/api/v1/groups/"+owner.Group.ID+"/alerts/ack-all", owner.AccessToken, nil); r.Code != http.StatusOK {
 		t.Fatalf("ack-all=%d", r.Code)
 	}
+
+	// Cross-group user cannot clear alerts -> 403.
+	if r := req("DELETE", "/api/v1/groups/"+owner.Group.ID+"/alerts", nonOwner.AccessToken, nil); r.Code != http.StatusForbidden {
+		t.Fatalf("cross-group clear alerts=%d, want 403", r.Code)
+	}
+	// Seed an alert in nonOwner's group to ensure clearing owner's group does not affect it.
+	if _, err := disp.Dispatch(ctx, protocol.AlertEnvelope{
+		GroupID: nonOwner.Group.ID, ModuleID: "core", AlertType: "test.other_group",
+		Severity: protocol.SeverityInfo, Title: "Other Group", Message: "Keep me",
+	}); err != nil {
+		t.Fatalf("dispatch other group alert: %v", err)
+	}
+	clearRec := req("DELETE", "/api/v1/groups/"+owner.Group.ID+"/alerts", owner.AccessToken, nil)
+	if clearRec.Code != http.StatusOK {
+		t.Fatalf("owner clear alerts=%d body=%s", clearRec.Code, clearRec.Body.String())
+	}
+	var clearResp struct {
+		Deleted int `json:"deleted"`
+	}
+	_ = json.Unmarshal(clearRec.Body.Bytes(), &clearResp)
+	if clearResp.Deleted != 2 {
+		t.Fatalf("expected 2 deleted alerts in owner group, got %d", clearResp.Deleted)
+	}
+	// Verify owner group is now empty while nonOwner group still has 1 alert.
+	afterOwner := req("GET", "/api/v1/groups/"+owner.Group.ID+"/alerts", owner.AccessToken, nil)
+	var afterOwnerResp struct {
+		Alerts              []protocol.AlertEnvelope `json:"alerts"`
+		UnacknowledgedCount int                      `json:"unacknowledged_count"`
+	}
+	_ = json.Unmarshal(afterOwner.Body.Bytes(), &afterOwnerResp)
+	if len(afterOwnerResp.Alerts) != 0 || afterOwnerResp.UnacknowledgedCount != 0 {
+		t.Fatalf("expected 0 alerts after clear, got %+v", afterOwnerResp)
+	}
+	afterOther := req("GET", "/api/v1/groups/"+nonOwner.Group.ID+"/alerts", nonOwner.AccessToken, nil)
+	var afterOtherResp struct {
+		Alerts []protocol.AlertEnvelope `json:"alerts"`
+	}
+	_ = json.Unmarshal(afterOther.Body.Bytes(), &afterOtherResp)
+	if len(afterOtherResp.Alerts) != 1 {
+		t.Fatalf("expected other group alert preserved, got %+v", afterOtherResp)
+	}
 }
 
 type failingTelemetryMod struct {
@@ -373,6 +415,7 @@ func TestExtensionEventFailureDoesNotIncrementIngestedMetric(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.Argon2MemoryKB = 4096
+	cfg.AllowPublicRegistration = true
 	mw := auth.NewMiddleware(st, cfg.JWTSecret, nil)
 	authSvc := auth.NewService(cfg, st, nil, nil, nil)
 	reg := modules.NewRegistry(st, nil)

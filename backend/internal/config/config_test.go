@@ -25,6 +25,9 @@ func TestDefaultConfigMatchesFrozenContract(t *testing.T) {
 	if cfg.PairingTTLSec != 600 || cfg.ClockSkewThresholdSec != 60 || cfg.WebhookURL != "" {
 		t.Fatalf("unexpected pairing/skew/webhook defaults: %+v", cfg)
 	}
+	if cfg.AllowPublicRegistration {
+		t.Fatalf("expected AllowPublicRegistration default to be false")
+	}
 	if !cfg.UsingDefaultJWTSecret() {
 		t.Fatalf("expected UsingDefaultJWTSecret() == true")
 	}
@@ -47,8 +50,9 @@ func TestLoadFromLookupAcceleratedE2EEnv(t *testing.T) {
 		"YUEGUARD_STANDBY_FLUSH_TIMEOUT_MS": "500",
 		"YUEGUARD_PAIRING_TTL_SEC":         "1",
 		"YUEGUARD_CLOCK_SKEW_THRESHOLD_SEC": "60",
-		"YUEGUARD_WEBHOOK_URL":             "http://127.0.0.1:19999/dead-webhook",
-		"YUEGUARD_LOG_LEVEL":               "DEBUG",
+		"YUEGUARD_WEBHOOK_URL":               "http://127.0.0.1:19999/dead-webhook",
+		"YUEGUARD_ALLOW_PUBLIC_REGISTRATION": "true",
+		"YUEGUARD_LOG_LEVEL":                 "DEBUG",
 	}
 	cfg, err := LoadFromLookup(func(k string) (string, bool) {
 		v, ok := env[k]
@@ -63,7 +67,7 @@ func TestLoadFromLookupAcceleratedE2EEnv(t *testing.T) {
 	if cfg.HeartbeatIntervalSec != 1 || cfg.HeartbeatTimeoutSec != 3 || cfg.GraceWindowSec != 1 {
 		t.Fatalf("accelerated timers not parsed: %+v", cfg)
 	}
-	if cfg.StandbyDebounceMs != 0 || cfg.PairingTTLSec != 1 || cfg.LogLevel != "debug" {
+	if cfg.StandbyDebounceMs != 0 || cfg.PairingTTLSec != 1 || cfg.LogLevel != "debug" || !cfg.AllowPublicRegistration {
 		t.Fatalf("unexpected parsed values: %+v", cfg)
 	}
 }
@@ -102,5 +106,16 @@ func TestValidateRejectsInvalidConfigs(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatalf("expected error for non-integer env var")
+	}
+
+	// Non-boolean env value returns parse error.
+	_, err = LoadFromLookup(func(k string) (string, bool) {
+		if k == "YUEGUARD_ALLOW_PUBLIC_REGISTRATION" {
+			return "not-a-bool", true
+		}
+		return "", false
+	})
+	if err == nil {
+		t.Fatalf("expected error for non-boolean env var")
 	}
 }

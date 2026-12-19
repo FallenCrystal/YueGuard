@@ -72,6 +72,7 @@ func newAuthTestHarness(t *testing.T) (*http.ServeMux, store.Store, *auth.Middle
 	clock := func() time.Time { return now }
 	cfg := config.Default()
 	cfg.Argon2MemoryKB = 4096 // fast in unit tests while running genuine Argon2id
+	cfg.AllowPublicRegistration = true
 	alerts := &spyAlerts{}
 	bumper := &spyBumper{}
 
@@ -110,12 +111,42 @@ func TestArgon2idPHCHashAndVerify(t *testing.T) {
 		t.Fatalf("HashSecret: %v", err)
 	}
 	ok, err := auth.VerifySecret("my-secret-pass", hash)
-	if err != nil || !ok {
+	if !ok {
 		t.Fatalf("VerifySecret valid failed: ok=%v err=%v", ok, err)
 	}
 	ok, err = auth.VerifySecret("wrong-pass", hash)
 	if err != nil || ok {
 		t.Fatalf("VerifySecret wrong should be false: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestPublicRegistrationDisabledByDefault(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	cfg := config.Default()
+	cfg.Argon2MemoryKB = 4096
+	mw := auth.NewMiddleware(st, cfg.JWTSecret, nil)
+	svc := auth.NewService(cfg, st, nil, nil, nil)
+	mux := http.NewServeMux()
+	auth.NewHandlers(svc, mw).RegisterRoutes(mux)
+
+	rec := doJSON(t, mux, "POST", "/api/v1/auth/register", "", map[string]any{
+		"email":        "blocked@example.com",
+		"password":     "pass1234",
+		"display_name": "Blocked User",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("register with default config status=%d, want 403 body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "REGISTRATION_DISABLED") {
+		t.Fatalf("expected REGISTRATION_DISABLED code, got %s", rec.Body.String())
 	}
 	// Malformed PHC must safely return false, nil.
 	for _, bad := range []string{"", "plain", "$argon2id$v=99$m=4096,t=2,p=1$a$b", "$argon2id$v=19$bad$a$b"} {

@@ -34,6 +34,7 @@ YueGuard is an extensible, low-power guardian platform for app usage duration co
 | `YUEGUARD_PAIRING_TTL_SEC` | `600` | Default single-use pairing code TTL (seconds) |
 | `YUEGUARD_CLOCK_SKEW_THRESHOLD_SEC` | `60` | Wall-clock drift threshold triggering `tamper.clock_skew` |
 | `YUEGUARD_WEBHOOK_URL` | `""` | Optional webhook URL for async alert delivery |
+| `YUEGUARD_ALLOW_PUBLIC_REGISTRATION` | `false` | Allow public Guardian self-registration via `POST /api/v1/auth/register` |
 
 ## Quickstart (Single-Binary Embedded Build)
 

@@ -67,6 +67,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 	}
 
 	cfg := config.Default()
+	cfg.AllowPublicRegistration = true
 	cfg.DBPath = dbPath
 	cfg.JWTSecret = "test-secret-appusage-m2"
 	cfg.HeartbeatIntervalSec = 5

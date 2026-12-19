@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -57,9 +56,9 @@ fun FleetScreen(
                         modifier = Modifier.padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("No Guarded Devices Paired", style = MaterialTheme.typography.titleMedium)
+                        Text("还没有已绑定设备", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "Open Settings to generate a single-use pairing code and link a Guarded device.",
+                            text = "请在「设置」中生成配对码，然后在被控端输入配对码完成绑定。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -95,10 +94,10 @@ private fun FleetSummaryHeader(devices: List<DeviceSummary>) {
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        StatPill("Total", devices.size.toString(), Modifier.weight(1f))
-        StatPill("Active", active.toString(), Modifier.weight(1f))
-        StatPill("Standby", standby.toString(), Modifier.weight(1f))
-        StatPill("Alert", disrupted.toString(), Modifier.weight(1f))
+        StatPill("总数", devices.size.toString(), Modifier.weight(1f))
+        StatPill("在线", active.toString(), Modifier.weight(1f))
+        StatPill("待机", standby.toString(), Modifier.weight(1f))
+        StatPill("异常", disrupted.toString(), Modifier.weight(1f))
     }
 }
 
@@ -149,7 +148,7 @@ private fun FleetDeviceCard(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "${device.platform.uppercase()} • Policy v${device.policyVersion}",
+                        text = formatPlatformLabel(device.platform),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -159,13 +158,13 @@ private fun FleetDeviceCard(
 
             if (!device.standbySince.isNullOrBlank() && device.presenceState == PresenceStates.STANDBY) {
                 Text(
-                    text = "Silent standby since ${device.standbySince}",
+                    text = "待机开始于 ${formatFriendlyTime(device.standbySince)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             } else if (!device.lastSeenAt.isNullOrBlank()) {
                 Text(
-                    text = "Last seen: ${device.lastSeenAt}",
+                    text = "最近活跃：${formatFriendlyTime(device.lastSeenAt)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -176,9 +175,9 @@ private fun FleetDeviceCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (device.presenceState == PresenceStates.PAUSED) {
-                    FilledTonalButton(onClick = onResume) { Text("Resume") }
+                    FilledTonalButton(onClick = onResume) { Text("恢复") }
                 } else {
-                    FilledTonalButton(onClick = onPause) { Text("Pause 30m") }
+                    FilledTonalButton(onClick = onPause) { Text("暂停 30 分") }
                 }
                 OutlinedButton(
                     onClick = {
@@ -188,23 +187,23 @@ private fun FleetDeviceCard(
                         }
                     },
                 ) {
-                    Text(if (expanded) "Hide Audit" else "Interruptions")
+                    Text(if (expanded) "收起记录" else "中断记录")
                 }
                 Spacer(Modifier.weight(1f))
                 TextButton(
                     onClick = onUnpair,
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                 ) {
-                    Text("Unpair")
+                    Text("解绑")
                 }
             }
 
             if (expanded) {
                 HorizontalDivider()
-                Text("Interruption Audit Log", style = MaterialTheme.typography.labelLarge)
+                Text("中断记录", style = MaterialTheme.typography.labelLarge)
                 if (interruptions.isNullOrEmpty()) {
                     Text(
-                        text = "No interruption events recorded.",
+                        text = "暂无中断记录",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -212,14 +211,14 @@ private fun FleetDeviceCard(
                     interruptions.take(5).forEach { log ->
                         Column(modifier = Modifier.padding(vertical = 4.dp)) {
                             Text(
-                                text = "${log.stateEntered} — ${log.reason}",
+                                text = "${formatPresenceStateLabel(log.stateEntered)} · ${formatInterruptionReason(log.reason)}",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.Medium,
                             )
                             Text(
-                                text = "Started: ${log.startedAt}" +
-                                    (log.downtimeMs?.let { " • Downtime ${formatDurationMs(it)}" } ?: "") +
-                                    (log.lastExitInfo?.let { " • Exit: ${it.reason}" } ?: ""),
+                                text = formatFriendlyTime(log.startedAt) +
+                                    (log.downtimeMs?.let { " · 持续 ${formatDurationMs(it)}" } ?: "") +
+                                    (log.lastExitInfo?.let { " · ${formatExitReason(it.reason)}" } ?: ""),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

@@ -260,6 +260,18 @@ func (s *SQLiteStore) AckAllGroupAlerts(ctx context.Context, groupID, userID str
 	return int(n), nil
 }
 
+func (s *SQLiteStore) ClearGroupAlerts(ctx context.Context, groupID string) (int, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM alerts WHERE group_id = ?`, groupID)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}
+
 func scanDynamicModule(sc rowScanner) (DynamicModuleRecord, error) {
 	var (
 		m              DynamicModuleRecord

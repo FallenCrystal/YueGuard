@@ -242,6 +242,9 @@ func (s *Service) issueTokens(ctx context.Context, u *store.User, groupID, role 
 // Register creates a new Guardian account and its initial Guard Group.
 // The first registered user atomically receives is_admin: true.
 func (s *Service) Register(ctx context.Context, email, password, displayName, groupName string) (*AuthResponse, error) {
+	if !s.cfg.AllowPublicRegistration {
+		return nil, protocol.NewAPIError(http.StatusForbidden, "REGISTRATION_DISABLED", "public registration is disabled")
+	}
 	normEmail, err := normalizeEmail(email)
 	if err != nil {
 		return nil, err

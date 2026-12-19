@@ -586,6 +586,13 @@ class YueGuardClient(
         responseSerializer = AckAllResponse.serializer(),
     )
 
+    suspend fun clearGroupAlerts(accessToken: String, groupId: String): DeleteAlertsResponse = sendJson(
+        method = "DELETE",
+        url = buildUrl("/api/v1/groups/${encodeSegment(groupId)}/alerts"),
+        token = accessToken,
+        responseSerializer = DeleteAlertsResponse.serializer(),
+    )
+
     suspend fun listModules(token: String, isDeviceToken: Boolean = false): List<ModuleDescriptor> = sendJson(
         method = "GET",
         url = buildUrl("/api/v1/modules"),

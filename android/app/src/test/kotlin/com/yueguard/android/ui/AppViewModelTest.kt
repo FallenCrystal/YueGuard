@@ -670,7 +670,7 @@ class AppViewModelTest {
             vm.guardianRegister("new@example.com", "short7!", "Parent", "Fam")
             delay(50L)
             assertEquals(0, server.requestCount)
-            assertTrue(vm.state.value.errorMessage?.contains("8 characters", ignoreCase = true) == true)
+            assertTrue(vm.state.value.errorMessage?.contains("8 位") == true)
 
             // 2. Valid registration with blank displayName auto-derives non-blank display_name matching backend contract!
             server.enqueue(
@@ -724,7 +724,7 @@ class AppViewModelTest {
                 vm.updateProtectionPin(badPin)
                 assertTrue(
                     "Expected validation error for badPin='$badPin', got ${vm.state.value.errorMessage}",
-                    vm.state.value.errorMessage?.contains("4–12 digits") == true,
+                    vm.state.value.errorMessage?.contains("4–12 位数字") == true,
                 )
             }
         } finally {
@@ -791,7 +791,7 @@ class AppViewModelTest {
             assertEquals("", store.loadGuardianSession().accessToken)
             assertEquals("", store.loadGuardianSession().refreshToken)
             assertFalse(vmTerminal.hasActiveGuardianWs())
-            assertTrue(vmTerminal.state.value.errorMessage?.contains("expired", ignoreCase = true) == true)
+            assertTrue(vmTerminal.state.value.errorMessage?.contains("过期") == true)
         } finally {
             vmTerminal.dispose()
         }
@@ -827,6 +827,102 @@ class AppViewModelTest {
             assertEquals("ref.valid.2", store.loadGuardianSession().refreshToken)
         } finally {
             vmTransient.dispose()
+        }
+    }
+
+    @Test
+    fun clearAllAlertsAndInstalledAppPickerResolutionWork() = runBlocking {
+        val deletedCalled = java.util.concurrent.atomic.AtomicBoolean(false)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/api/v1/ws/guardian") ->
+                        MockResponse().withWebSocketUpgrade(closingWsListener())
+                    request.method == "DELETE" && path == "/api/v1/groups/grp_1/alerts" -> {
+                        deletedCalled.set(true)
+                        MockResponse().setResponseCode(200).setBody("""{"deleted":2}""")
+                    }
+                    path == "/api/v1/modules/app_usage/devices/dev_1/apps" ->
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"apps":[{"package_id":"com.tencent.tmgp.sgame","display_name":"王者荣耀","category":"games","is_system_app":false}],"app_groups":[]}"""
+                        )
+                    path.contains("/modules/app_usage/devices/dev_1/summary") ->
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"device_id":"dev_1","period":"daily","start_date":"2026-12-19","end_date":"2026-12-19","total_duration_ms":600000,"previous_total_ms":0,"delta_ms":600000,"hourly_ms":[],"by_app":[],"by_category":[]}"""
+                        )
+                    path.contains("/devices/dev_1/policy") ->
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"device_id":"dev_1","policy_version":1,"policy_hash":"h1","rules":[],"active_grants":[]}"""
+                        )
+                    path.contains("/devices") ->
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"devices":[{"id":"dev_1","group_id":"grp_1","device_name":"Kids Phone","platform":"android","presence_state":"ACTIVE"}]}"""
+                        )
+                    path.contains("/alerts") ->
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"alerts":[{"alert_id":"alt_1","group_id":"grp_1","device_id":"dev_1","module_id":"core","alert_type":"device.interrupted_killed","severity":"critical","title":"Interrupted","occurred_at":"2026-12-19T02:00:00Z"}],"unacknowledged_count":1}"""
+                        )
+                    path.contains("/unlock-requests") ->
+                        MockResponse().setResponseCode(200).setBody("""{"unlock_requests":[]}""")
+                    else ->
+                        MockResponse().setResponseCode(200).setBody("{}")
+                }
+            }
+        }
+
+        store.saveAppSettings(AppSettingsFile(serverUrl = server.url("/").toString().trimEnd('/'), appMode = AppMode.GUARDIAN.name))
+        store.saveGuardianSession(GuardianSessionFile("jwt.ok", "ref.ok", sampleUser, sampleGroup))
+
+        val vm = AppViewModel(store, client, coordinator, scope)
+        try {
+            val deadline = System.currentTimeMillis() + 3000L
+            while (System.currentTimeMillis() < deadline && (vm.state.value.alerts.isEmpty() || vm.state.value.deviceAppsByDevice["dev_1"].isNullOrEmpty())) {
+                delay(20L)
+            }
+            assertEquals("王者荣耀", vm.state.value.resolveAppDisplayName("com.tencent.tmgp.sgame", "dev_1"))
+
+            // Clear alerts via API
+            vm.clearAllAlerts()
+            val clearDeadline = System.currentTimeMillis() + 3000L
+            while (System.currentTimeMillis() < clearDeadline && (!deletedCalled.get() || vm.state.value.alerts.isNotEmpty())) {
+                delay(20L)
+            }
+            assertTrue("Expected DELETE /api/v1/groups/grp_1/alerts", deletedCalled.get())
+            assertTrue(vm.state.value.alerts.isEmpty())
+            assertEquals(0, vm.state.value.unacknowledgedAlertCount)
+
+            // Also verify alert.cleared realtime event empties alert list
+            vm.handleGuardianEvent(
+                RealtimeEvent(
+                    type = "alert.created",
+                    payload = buildJsonObject {
+                        put("alert_id", "alt_2")
+                        put("group_id", "grp_1")
+                        put("severity", "warning")
+                        put("title", "Test")
+                    },
+                )
+            )
+            assertEquals(1, vm.state.value.alerts.size)
+            vm.handleGuardianEvent(
+                RealtimeEvent(
+                    type = "alert.cleared",
+                    payload = buildJsonObject {
+                        put("group_id", "grp_1")
+                        put("deleted", 1)
+                    },
+                )
+            )
+            assertTrue(vm.state.value.alerts.isEmpty())
+            assertEquals(0, vm.state.value.unacknowledgedAlertCount)
+
+            // Friendly time formatting never dumps raw ISO 'T...Z'
+            val nowMs = Instant.parse("2026-12-19T02:02:00Z").toEpochMilli()
+            assertEquals("2分钟前", formatFriendlyTime("2026-12-19T02:00:00Z", nowMs))
+            assertEquals("刚刚", formatFriendlyTime("2026-12-19T02:01:40Z", nowMs))
+        } finally {
+            vm.dispose()
         }
     }
 }

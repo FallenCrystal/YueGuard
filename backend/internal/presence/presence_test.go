@@ -53,6 +53,7 @@ func setupPresenceEnv(t *testing.T, graceDur, hbTimeout time.Duration) *presence
 	}
 
 	cfg := config.Default()
+	cfg.AllowPublicRegistration = true
 	cfg.Argon2MemoryKB = 4096
 	cfg.HeartbeatIntervalSec = 1
 	cfg.HeartbeatTimeoutSec = 3
@@ -716,6 +717,7 @@ func TestColdBootStartHydratesOpenInterruptStartForDowntimeMs(t *testing.T) {
 	}
 
 	cfg := config.Default()
+	cfg.AllowPublicRegistration = true
 	cfg.Argon2MemoryKB = 4096
 	cfg.HeartbeatIntervalSec = 5
 	cfg.HeartbeatTimeoutSec = 15

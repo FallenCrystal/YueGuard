@@ -8,6 +8,7 @@ import com.yueguard.android.guard.GuardUiSnapshot
 import com.yueguard.android.guard.OfflineUnlockResult
 import com.yueguard.android.guard.PinVerifyUiResult
 import com.yueguard.android.net.AlertAcknowledgedPayload
+import com.yueguard.android.net.AlertClearedPayload
 import com.yueguard.android.net.AlertEnvelope
 import com.yueguard.android.net.ApiException
 import com.yueguard.android.net.CreatePolicyRuleRequest
@@ -15,6 +16,7 @@ import com.yueguard.android.net.DeviceSummary
 import com.yueguard.android.net.GroupDto
 import com.yueguard.android.net.GuardianWsSession
 import com.yueguard.android.net.HealthResponse
+import com.yueguard.android.net.InstalledAppDto
 import com.yueguard.android.net.InterruptionLog
 import com.yueguard.android.net.OfflineUnlockCodeResponse
 import com.yueguard.android.net.PairingTokenResponse
@@ -74,11 +76,29 @@ data class AppUiState(
     val selectedPeriod: String = "daily",
     val usageSummary: UsageSummaryResponse? = null,
     val selectedDevicePolicy: PolicyBundle? = null,
+    val deviceAppsByDevice: Map<String, List<InstalledAppDto>> = emptyMap(),
     val latestPairingToken: PairingTokenResponse? = null,
     val latestOfflineCode: OfflineUnlockCodeResponse? = null,
     // Guarded live snapshot
     val guardSnapshot: GuardUiSnapshot = GuardUiSnapshot(),
-)
+) {
+    fun resolveAppDisplayName(packageId: String, deviceId: String? = selectedDeviceId): String {
+        if (packageId.isBlank() || packageId == "*") return "全部应用"
+        val deviceApps = deviceId?.let { deviceAppsByDevice[it] }.orEmpty()
+        deviceApps.firstOrNull { it.packageId == packageId && it.displayName.isNotBlank() }?.let {
+            return it.displayName
+        }
+        deviceAppsByDevice.values.forEach { list ->
+            list.firstOrNull { it.packageId == packageId && it.displayName.isNotBlank() }?.let {
+                return it.displayName
+            }
+        }
+        usageSummary?.byApp?.firstOrNull { it.packageId == packageId && it.displayName.isNotBlank() }?.let {
+            return it.displayName
+        }
+        return packageId
+    }
+}
 
 /**
  * Unified state coordinator driving both Guardian Mode (管控端) and Guarded Mode (被控端)
@@ -230,7 +250,7 @@ class AppViewModel(
 
     private fun expireGuardianSession(
         expectedGen: Long,
-        message: String = "Guardian session expired. Please sign in again.",
+        message: String = "登录已过期，请重新登录",
     ) {
         val wsToStop = synchronized(sessionLock) {
             if (disposed || sessionGeneration != expectedGen || _state.value.appMode != AppMode.GUARDIAN) {
@@ -358,22 +378,28 @@ class AppViewModel(
         }
     }
 
-    fun checkServerHealth() {
+    fun checkServerHealth(silent: Boolean = false) {
         scope.launch {
-            _state.update { it.copy(isLoading = true, errorMessage = null, statusMessage = null) }
+            if (!silent) {
+                _state.update { it.copy(isLoading = true, errorMessage = null, statusMessage = null) }
+            }
             runCatching { client.health() }
                 .onSuccess { h ->
                     _state.update {
                         it.copy(
-                            isLoading = false,
+                            isLoading = if (silent) it.isLoading else false,
                             healthInfo = h,
-                            statusMessage = "Connected to YueGuard v${h.version} (modules: ${h.registeredModules.joinToString()})",
+                            statusMessage = if (silent) it.statusMessage else "连接成功（v${h.version}）",
                         )
                     }
                 }
                 .onFailure { err ->
                     _state.update {
-                        it.copy(isLoading = false, healthInfo = null, errorMessage = "Server check failed: ${err.message}")
+                        it.copy(
+                            isLoading = if (silent) it.isLoading else false,
+                            healthInfo = null,
+                            errorMessage = if (silent) it.errorMessage else "无法连接服务器：${err.message}",
+                        )
                     }
                 }
         }
@@ -400,7 +426,7 @@ class AppViewModel(
                 .onFailure { err ->
                     synchronized(sessionLock) {
                         if (disposed || sessionGeneration != startGen) return@onFailure
-                        _state.update { it.copy(isLoading = false, errorMessage = err.message ?: "Login failed") }
+                        _state.update { it.copy(isLoading = false, errorMessage = formatFriendlyError(err, "登录失败")) }
                     }
                 }
         }
@@ -409,15 +435,15 @@ class AppViewModel(
     fun guardianRegister(email: String, password: String, displayName: String, groupName: String) {
         val cleanEmail = email.trim()
         if (cleanEmail.isBlank()) {
-            _state.update { it.copy(errorMessage = "Email is required") }
+            _state.update { it.copy(errorMessage = "请输入邮箱") }
             return
         }
         if (password.length < 8) {
-            _state.update { it.copy(errorMessage = "Password must be at least 8 characters") }
+            _state.update { it.copy(errorMessage = "密码至少需要 8 位字符") }
             return
         }
         val effectiveDisplayName = displayName.trim().ifBlank {
-            cleanEmail.substringBefore('@').ifBlank { "Guardian" }
+            cleanEmail.substringBefore('@').ifBlank { "家长" }
         }
         val startGen = synchronized(sessionLock) {
             if (disposed) return
@@ -442,7 +468,7 @@ class AppViewModel(
             }.onFailure { err ->
                 synchronized(sessionLock) {
                     if (disposed || sessionGeneration != startGen) return@onFailure
-                    _state.update { it.copy(isLoading = false, errorMessage = err.message ?: "Registration failed") }
+                    _state.update { it.copy(isLoading = false, errorMessage = formatFriendlyError(err, "注册失败")) }
                 }
             }
         }
@@ -468,7 +494,7 @@ class AppViewModel(
                     appMode = AppMode.GUARDIAN,
                     guardianUser = user,
                     guardianGroup = group,
-                    statusMessage = "Signed in as ${user.displayName.ifBlank { user.email }}",
+                    statusMessage = "已登录：${user.displayName.ifBlank { user.email }}",
                 )
             }
             persistSettings()
@@ -501,7 +527,8 @@ class AppViewModel(
                     selectedDevicePolicy = null,
                     latestPairingToken = null,
                     latestOfflineCode = null,
-                    statusMessage = "Signed out",
+                    deviceAppsByDevice = emptyMap(),
+                    statusMessage = "已退出登录",
                 )
             }
             persistSettings()
@@ -533,7 +560,7 @@ class AppViewModel(
                     guardianUser = null,
                     guardianGroup = null,
                     guardianWsConnected = false,
-                    statusMessage = "Switched to Guarded Mode (Guardian tokens purged)",
+                    statusMessage = "已切换为被控端",
                     errorMessage = null,
                 )
             }
@@ -554,7 +581,7 @@ class AppViewModel(
                 it.copy(
                     isLoading = false,
                     appMode = AppMode.ONBOARDING,
-                    statusMessage = "Guardian PIN verified — choose role",
+                    statusMessage = "验证通过，请选择设备角色",
                     errorMessage = null,
                 )
             }
@@ -593,7 +620,7 @@ class AppViewModel(
                                 guardianUser = null,
                                 guardianGroup = null,
                                 guardianWsConnected = false,
-                                statusMessage = "Paired as ${creds.deviceName}",
+                                statusMessage = "已配对：${creds.deviceName}",
                             )
                         }
                         persistSettings()
@@ -604,7 +631,7 @@ class AppViewModel(
                 .onFailure { err ->
                     synchronized(sessionLock) {
                         if (disposed || sessionGeneration != startGen) return@onFailure
-                        _state.update { it.copy(isLoading = false, errorMessage = "Pairing failed: ${err.message}") }
+                        _state.update { it.copy(isLoading = false, errorMessage = formatFriendlyError(err, "配对失败")) }
                     }
                 }
         }
@@ -633,7 +660,7 @@ class AppViewModel(
                             it.copy(
                                 isLoading = false,
                                 appMode = AppMode.ONBOARDING,
-                                statusMessage = "Device unpaired cleanly",
+                                statusMessage = "已解除绑定",
                             )
                         }
                         persistSettings()
@@ -642,7 +669,7 @@ class AppViewModel(
                 .onFailure { err ->
                     synchronized(sessionLock) {
                         if (disposed || sessionGeneration != startGen) return@onFailure
-                        _state.update { it.copy(isLoading = false, errorMessage = "Unpair failed: ${err.message}") }
+                        _state.update { it.copy(isLoading = false, errorMessage = formatFriendlyError(err, "解绑失败")) }
                     }
                 }
         }
@@ -832,6 +859,18 @@ class AppViewModel(
                     }
                 }
             }
+            "alert.cleared" -> {
+                runCatching {
+                    YueGuardJson.decodeFromString(AlertClearedPayload.serializer(), event.payload.toString())
+                }.onSuccess {
+                    _state.update { cur ->
+                        cur.copy(
+                            alerts = emptyList(),
+                            unacknowledgedAlertCount = 0,
+                        )
+                    }
+                }
+            }
             "unlock_request.created" -> {
                 runCatching {
                     YueGuardJson.decodeFromString(UnlockRequestCreatedPayload.serializer(), event.payload.toString())
@@ -956,16 +995,24 @@ class AppViewModel(
             runCatching {
                 val summary = withGuardianAuth { tok -> client.getUsageSummary(tok, deviceId, period = period) }
                 val policyRes = withGuardianAuth { tok -> client.getPolicy(tok, deviceId, isDeviceToken = false) }
-                summary to (policyRes as? PolicyFetchResult.Updated)?.bundle
-            }.onSuccess { (summary, policy) ->
-                _state.update {
-                    it.copy(
+                val appsRes = runCatching {
+                    withGuardianAuth { tok -> client.getDeviceApps(tok, deviceId, isDeviceToken = false) }
+                }.getOrNull()
+                Triple(summary, (policyRes as? PolicyFetchResult.Updated)?.bundle, appsRes?.apps)
+            }.onSuccess { (summary, policy, apps) ->
+                _state.update { cur ->
+                    cur.copy(
                         usageSummary = summary,
-                        selectedDevicePolicy = policy ?: it.selectedDevicePolicy,
+                        selectedDevicePolicy = policy ?: cur.selectedDevicePolicy,
+                        deviceAppsByDevice = if (apps != null) {
+                            cur.deviceAppsByDevice + (deviceId to apps)
+                        } else {
+                            cur.deviceAppsByDevice
+                        },
                     )
                 }
             }.onFailure { err ->
-                _state.update { it.copy(errorMessage = err.message) }
+                _state.update { it.copy(errorMessage = formatFriendlyError(err, "加载数据失败")) }
             }
         }
     }
@@ -987,10 +1034,10 @@ class AppViewModel(
         scope.launch {
             runCatching { withGuardianAuth { tok -> client.pauseDevice(tok, deviceId, durationSec, "guardian_pause") } }
                 .onSuccess {
-                    _state.update { it.copy(statusMessage = "Device monitoring paused") }
+                    _state.update { it.copy(statusMessage = "已暂停守护 30 分钟") }
                     refreshGuardianData()
                 }
-                .onFailure { err -> _state.update { it.copy(errorMessage = err.message) } }
+                .onFailure { err -> _state.update { it.copy(errorMessage = formatFriendlyError(err, "操作失败")) } }
         }
     }
 
@@ -999,10 +1046,10 @@ class AppViewModel(
         scope.launch {
             runCatching { withGuardianAuth { tok -> client.resumeDevice(tok, deviceId) } }
                 .onSuccess {
-                    _state.update { it.copy(statusMessage = "Device monitoring resumed") }
+                    _state.update { it.copy(statusMessage = "已恢复守护") }
                     refreshGuardianData()
                 }
-                .onFailure { err -> _state.update { it.copy(errorMessage = err.message) } }
+                .onFailure { err -> _state.update { it.copy(errorMessage = formatFriendlyError(err, "操作失败")) } }
         }
     }
 
@@ -1011,10 +1058,10 @@ class AppViewModel(
         scope.launch {
             runCatching { withGuardianAuth { tok -> client.unpairDevice(tok, deviceId, pin = null, isDeviceToken = false) } }
                 .onSuccess {
-                    _state.update { it.copy(statusMessage = "Device unpaired") }
+                    _state.update { it.copy(statusMessage = "已解除设备绑定") }
                     refreshGuardianData()
                 }
-                .onFailure { err -> _state.update { it.copy(errorMessage = err.message) } }
+                .onFailure { err -> _state.update { it.copy(errorMessage = formatFriendlyError(err, "解绑失败")) } }
         }
     }
 
@@ -1038,7 +1085,31 @@ class AppViewModel(
             runCatching { withGuardianAuth { tok -> client.ackAllAlerts(tok, gid) } }
                 .onSuccess {
                     refreshGuardianData()
-                    _state.update { it.copy(statusMessage = "All alerts acknowledged") }
+                    _state.update { it.copy(statusMessage = "已全部标为已读") }
+                }
+                .onFailure { err ->
+                    _state.update { it.copy(errorMessage = formatFriendlyError(err, "操作失败")) }
+                }
+        }
+    }
+
+    fun clearAllAlerts() {
+        val gid = _state.value.guardianGroup?.id ?: return
+        if (guardianAccessToken.isBlank()) return
+        scope.launch {
+            runCatching { withGuardianAuth { tok -> client.clearGroupAlerts(tok, gid) } }
+                .onSuccess { resp ->
+                    _state.update {
+                        it.copy(
+                            alerts = emptyList(),
+                            unacknowledgedAlertCount = 0,
+                            statusMessage = if (resp.deleted > 0) "已清空 ${resp.deleted} 条提醒" else "暂无可清空的提醒",
+                            errorMessage = null,
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _state.update { it.copy(errorMessage = formatFriendlyError(err, "清空提醒失败")) }
                 }
         }
     }
@@ -1062,10 +1133,10 @@ class AppViewModel(
                     )
                 }
             }.onSuccess {
-                _state.update { it.copy(statusMessage = if (approve) "Extra time approved" else "Request denied") }
+                _state.update { it.copy(statusMessage = if (approve) "已同意延时" else "已拒绝申请") }
                 refreshGuardianData()
             }.onFailure { err ->
-                _state.update { it.copy(errorMessage = err.message) }
+                _state.update { it.copy(errorMessage = formatFriendlyError(err, "处理申请失败")) }
             }
         }
     }
@@ -1078,7 +1149,7 @@ class AppViewModel(
                     _state.update { it.copy(latestOfflineCode = resp, errorMessage = null) }
                 }
                 .onFailure { err ->
-                    _state.update { it.copy(errorMessage = err.message) }
+                    _state.update { it.copy(errorMessage = formatFriendlyError(err, "生成解锁码失败")) }
                 }
         }
     }
@@ -1087,12 +1158,12 @@ class AppViewModel(
         if (guardianAccessToken.isBlank()) return
         scope.launch {
             runCatching { withGuardianAuth { tok -> client.createPolicyRule(tok, deviceId, request) } }
-                .onSuccess { resp ->
-                    _state.update { it.copy(statusMessage = "Rule saved (policy v${resp.policyVersion})", errorMessage = null) }
+                .onSuccess {
+                    _state.update { it.copy(statusMessage = "规则已保存", errorMessage = null) }
                     loadDeviceAnalyticsAndPolicy(deviceId)
                 }
                 .onFailure { err ->
-                    _state.update { it.copy(errorMessage = err.message) }
+                    _state.update { it.copy(errorMessage = formatFriendlyError(err, "保存规则失败")) }
                 }
         }
     }
@@ -1101,12 +1172,12 @@ class AppViewModel(
         if (guardianAccessToken.isBlank()) return
         scope.launch {
             runCatching { withGuardianAuth { tok -> client.deletePolicyRule(tok, deviceId, ruleId) } }
-                .onSuccess { resp ->
-                    _state.update { it.copy(statusMessage = "Rule removed (policy v${resp.policyVersion})", errorMessage = null) }
+                .onSuccess {
+                    _state.update { it.copy(statusMessage = "规则已删除", errorMessage = null) }
                     loadDeviceAnalyticsAndPolicy(deviceId)
                 }
                 .onFailure { err ->
-                    _state.update { it.copy(errorMessage = err.message) }
+                    _state.update { it.copy(errorMessage = formatFriendlyError(err, "删除规则失败")) }
                 }
         }
     }
@@ -1120,16 +1191,16 @@ class AppViewModel(
                     client.createPairingToken(tok, gid, ttlSec = 600, label = label.ifBlank { null })
                 }
             }.onSuccess { tok ->
-                _state.update { it.copy(latestPairingToken = tok, statusMessage = "Pairing code created", errorMessage = null) }
+                _state.update { it.copy(latestPairingToken = tok, statusMessage = "配对码已生成", errorMessage = null) }
             }.onFailure { err ->
-                _state.update { it.copy(errorMessage = err.message) }
+                _state.update { it.copy(errorMessage = formatFriendlyError(err, "生成配对码失败")) }
             }
         }
     }
 
     fun updateProtectionPin(pin: String) {
         if (pin.length !in 4..12 || pin.trim() != pin || !pin.all { it in '0'..'9' }) {
-            _state.update { it.copy(errorMessage = "Guardian Protection PIN must be 4–12 digits (0–9)") }
+            _state.update { it.copy(errorMessage = "保护密码须为 4–12 位数字") }
             return
         }
         val gid = _state.value.guardianGroup?.id ?: return
@@ -1143,14 +1214,29 @@ class AppViewModel(
                                 hasProtectionPin = resp.hasProtectionPin,
                                 pinUpdatedAt = resp.pinUpdatedAt,
                             ),
-                            statusMessage = "Guardian Protection PIN updated & synced to policy",
+                            statusMessage = "保护密码已更新",
                             errorMessage = null,
                         )
                     }
                 }
                 .onFailure { err ->
-                    _state.update { it.copy(errorMessage = err.message) }
+                    _state.update { it.copy(errorMessage = formatFriendlyError(err, "更新密码失败")) }
                 }
         }
+    }
+
+    private fun formatFriendlyError(err: Throwable, fallback: String): String {
+        if (err is ApiException) {
+            return when (err.errorCode) {
+                "REGISTRATION_DISABLED" -> "当前服务器已禁用公开注册"
+                "UNAUTHORIZED" -> "邮箱或密码不正确"
+                "CONFLICT" -> "该邮箱已被注册"
+                "NOT_FOUND" -> "目标不存在或已失效"
+                "PIN_LOCKED" -> "密码错误次数过多，请稍后再试"
+                "INVALID_PIN" -> "保护密码不正确"
+                else -> err.message.ifBlank { fallback }
+            }
+        }
+        return err.message?.takeIf { it.isNotBlank() }?.let { "$fallback：$it" } ?: fallback
     }
 }

@@ -12,7 +12,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -44,20 +46,25 @@ fun AlertsScreen(
     uiState: AppUiState,
     viewModel: AppViewModel,
 ) {
-    var subTab by remember { mutableIntStateOf(0) } // 0 = Alerts, 1 = Unlocks & Offline Code
+    var subTab by remember { mutableIntStateOf(0) } // 0 = 提醒, 1 = 延时与解锁码
     var severityFilter by remember { mutableStateOf("all") }
+    var showClearConfirm by remember { mutableStateOf(false) }
+
+    val deviceNameById = remember(uiState.devices) {
+        uiState.devices.associate { it.id to it.canonicalName }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         TabRow(selectedTabIndex = subTab) {
             Tab(
                 selected = subTab == 0,
                 onClick = { subTab = 0 },
-                text = { Text("Alerts (${uiState.unacknowledgedAlertCount})") },
+                text = { Text("提醒（${uiState.unacknowledgedAlertCount}）") },
             )
             Tab(
                 selected = subTab == 1,
                 onClick = { subTab = 1 },
-                text = { Text("Unlocks & Offline Code") },
+                text = { Text("延时与解锁码") },
             )
         }
 
@@ -78,16 +85,24 @@ fun AlertsScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        listOf("all", "critical", "warning", "info").forEach { sev ->
+                        listOf("all" to "全部", "critical" to "严重", "warning" to "警告", "info" to "通知").forEach { (sev, label) ->
                             FilterChip(
                                 selected = severityFilter == sev,
                                 onClick = { severityFilter = sev },
-                                label = { Text(sev.replaceFirstChar { it.uppercase() }) },
+                                label = { Text(label) },
                             )
                         }
                         if (uiState.unacknowledgedAlertCount > 0) {
                             TextButton(onClick = { viewModel.acknowledgeAllAlerts() }) {
-                                Text("Ack All")
+                                Text("全部已读")
+                            }
+                        }
+                        if (uiState.alerts.isNotEmpty()) {
+                            TextButton(
+                                onClick = { showClearConfirm = true },
+                                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            ) {
+                                Text("清空")
                             }
                         }
                     }
@@ -100,7 +115,7 @@ fun AlertsScreen(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                         ) {
                             Text(
-                                text = "No alerts matching filter.",
+                                text = "暂无提醒",
                                 modifier = Modifier.padding(18.dp),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -119,6 +134,7 @@ fun AlertsScreen(
                             "warning" -> statusColors.onWarningContainer
                             else -> MaterialTheme.colorScheme.onSurface
                         }
+                        val deviceLabel = alert.deviceId?.let { deviceNameById[it] }
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             colors = CardDefaults.cardColors(containerColor = container),
@@ -130,41 +146,48 @@ fun AlertsScreen(
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        text = alert.title.ifBlank { alert.alertType },
+                                        text = formatAlertDisplayTitle(alert),
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.SemiBold,
                                         color = contentColor,
+                                        modifier = Modifier.weight(1f),
                                     )
                                     Text(
-                                        text = alert.severity.uppercase(),
+                                        text = formatSeverityLabel(alert.severity),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = contentColor,
                                     )
                                 }
-                                Text(
-                                    text = alert.message,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = contentColor,
-                                )
+                                if (alert.message.isNotBlank()) {
+                                    Text(
+                                        text = alert.message,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = contentColor,
+                                    )
+                                }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        text = "${alert.moduleId} • ${alert.occurredAt}",
+                                        text = listOfNotNull(
+                                            deviceLabel,
+                                            formatFriendlyTime(alert.occurredAt),
+                                        ).joinToString(" · "),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = contentColor.copy(alpha = 0.8f),
                                     )
                                     if (alert.acknowledgedAt == null) {
                                         TextButton(onClick = { viewModel.acknowledgeAlert(alert.canonicalId) }) {
-                                            Text("Acknowledge")
+                                            Text("已读")
                                         }
                                     } else {
                                         Text(
-                                            text = "Acknowledged",
+                                            text = "已读",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = contentColor.copy(alpha = 0.7f),
                                         )
@@ -179,6 +202,30 @@ fun AlertsScreen(
             UnlocksAndOfflineCodeTab(uiState, viewModel)
         }
     }
+
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            title = { Text("清空全部提醒？") },
+            text = { Text("清空后将删除当前家庭组的全部提醒记录，无法恢复。") },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        showClearConfirm = false
+                        viewModel.clearAllAlerts()
+                    },
+                ) {
+                    Text("清空")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -191,13 +238,16 @@ private fun UnlocksAndOfflineCodeTab(
     var targetDeviceId by remember(uiState.devices, uiState.selectedDeviceId) {
         mutableStateOf(uiState.selectedDeviceId ?: uiState.devices.firstOrNull()?.id.orEmpty())
     }
+    val deviceNameById = remember(uiState.devices) {
+        uiState.devices.associate { it.id to it.canonicalName }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Offline 8-Digit HMAC Code Generator
+        // 8 位临时解锁码
         item {
             ElevatedCard(
                 modifier = Modifier.fillMaxWidth(),
@@ -208,14 +258,9 @@ private fun UnlocksAndOfflineCodeTab(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        text = "8-Digit Offline Unlock Code Generator",
+                        text = "临时解锁码",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "Works even when the Guarded device has zero internet connection.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     if (uiState.devices.isNotEmpty()) {
                         LazyRow(
@@ -236,7 +281,7 @@ private fun UnlocksAndOfflineCodeTab(
                             FilterChip(
                                 selected = selectedBucket == mins,
                                 onClick = { selectedBucket = mins },
-                                label = { Text("${mins} min") },
+                                label = { Text("${mins} 分钟") },
                             )
                         }
                     }
@@ -244,7 +289,7 @@ private fun UnlocksAndOfflineCodeTab(
                         enabled = targetDeviceId.isNotBlank(),
                         onClick = { viewModel.generateOfflineUnlockCode(targetDeviceId, selectedBucket) },
                     ) {
-                        Text("Generate 8-Digit Code")
+                        Text("生成解锁码")
                     }
 
                     val codeResp = uiState.latestOfflineCode
@@ -267,7 +312,7 @@ private fun UnlocksAndOfflineCodeTab(
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                                 )
                                 Text(
-                                    text = "${codeResp.durationBucketMin}m grant • Valid until ${codeResp.validUntil}",
+                                    text = "可用 ${codeResp.durationBucketMin} 分钟 · 有效期至 ${formatExpiryTime(codeResp.validUntil)}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                                 )
@@ -278,10 +323,10 @@ private fun UnlocksAndOfflineCodeTab(
             }
         }
 
-        // Pending Extra-Time Unlock Requests
+        // 延时申请列表
         item {
             Text(
-                text = "Extra-Time Requests",
+                text = "延时申请",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
@@ -294,7 +339,7 @@ private fun UnlocksAndOfflineCodeTab(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 ) {
                     Text(
-                        text = "No unlock requests yet.",
+                        text = "暂无延时申请",
                         modifier = Modifier.padding(16.dp),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -304,6 +349,8 @@ private fun UnlocksAndOfflineCodeTab(
             items(uiState.unlockRequests, key = { it.id }) { req ->
                 var grantMin by remember(req.id) { mutableIntStateOf(((req.requestedSec / 60L).toInt()).coerceIn(5, 60)) }
                 var overrideHard by remember(req.id) { mutableStateOf(false) }
+                val appLabel = uiState.resolveAppDisplayName(req.packageId, req.deviceId)
+                val deviceLabel = deviceNameById[req.deviceId]
 
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -316,13 +363,31 @@ private fun UnlocksAndOfflineCodeTab(
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(req.packageId, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                            Text(req.status.uppercase(), style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                text = appLabel,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = formatUnlockStatusLabel(req.status),
+                                style = MaterialTheme.typography.labelMedium,
+                            )
                         }
+                        Text(
+                            text = listOfNotNull(
+                                deviceLabel,
+                                "申请 ${formatDurationSec(req.requestedSec)}",
+                                formatFriendlyTime(req.createdAt),
+                            ).joinToString(" · "),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         if (req.reason.isNotBlank()) {
                             Text(
-                                text = "Reason: ${req.reason}",
+                                text = "备注：${req.reason}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -333,13 +398,13 @@ private fun UnlocksAndOfflineCodeTab(
                                     FilterChip(
                                         selected = grantMin == mins,
                                         onClick = { grantMin = mins },
-                                        label = { Text("${mins}m") },
+                                        label = { Text("${mins} 分钟") },
                                     )
                                 }
                             }
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Checkbox(checked = overrideHard, onCheckedChange = { overrideHard = it })
-                                Text("Override hard app_block", style = MaterialTheme.typography.bodySmall)
+                                Text("临时允许已禁用应用", style = MaterialTheme.typography.bodySmall)
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 FilledTonalButton(
@@ -352,12 +417,12 @@ private fun UnlocksAndOfflineCodeTab(
                                         )
                                     },
                                 ) {
-                                    Text("Approve (${grantMin}m)")
+                                    Text("同意（${grantMin} 分钟）")
                                 }
                                 OutlinedButton(
                                     onClick = { viewModel.decideUnlockRequest(req.id, approve = false) },
                                 ) {
-                                    Text("Deny")
+                                    Text("拒绝")
                                 }
                             }
                         }

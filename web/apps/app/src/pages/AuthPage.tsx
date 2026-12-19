@@ -19,6 +19,7 @@ type AuthTab = 'login' | 'register';
 export function AuthPage() {
   const navigate = useNavigate();
   const {
+    client,
     status,
     errorMessage,
     login,
@@ -28,6 +29,7 @@ export function AuthPage() {
   } = useAppAuth();
   const { paired } = useGuardedRuntime();
 
+  const [registrationEnabled, setRegistrationEnabled] = useState(false);
   const [tab, setTab] = useState<AuthTab>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -35,6 +37,25 @@ export function AuthPage() {
   const [groupName, setGroupName] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    client
+      .getHealth()
+      .then((h) => {
+        if (!cancelled) {
+          const allowed = h.registration_enabled === true;
+          setRegistrationEnabled(allowed);
+          if (!allowed) setTab('login');
+        }
+      })
+      .catch(() => {
+        // Default to disabled when health check fails.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client]);
 
   useEffect(() => {
     if (status === 'authenticated') {
@@ -116,18 +137,20 @@ export function AuthPage() {
 
           {formError && <M3Banner tone="error" message={formError} />}
 
-          <M3SegmentedButton<AuthTab>
-            ariaLabel="Authentication mode"
-            value={tab}
-            onChange={(v) => {
-              setTab(v);
-              setFormError(null);
-            }}
-            options={[
-              { value: 'login', label: 'Sign In', icon: 'login' },
-              { value: 'register', label: 'Register', icon: 'person' },
-            ]}
-          />
+          {registrationEnabled && (
+            <M3SegmentedButton<AuthTab>
+              ariaLabel="Authentication mode"
+              value={tab}
+              onChange={(v) => {
+                setTab(v);
+                setFormError(null);
+              }}
+              options={[
+                { value: 'login', label: 'Sign In', icon: 'login' },
+                { value: 'register', label: 'Register', icon: 'person' },
+              ]}
+            />
+          )}
 
           <form className="yg-stack-md" onSubmit={handleSubmit}>
             <M3TextField

@@ -48,6 +48,7 @@ func TestRealtimeTenantIsolationSSEAndAdminRBAC(t *testing.T) {
 	}
 
 	cfg := config.Default()
+	cfg.AllowPublicRegistration = true
 	cfg.Argon2MemoryKB = 4096
 	mw := auth.NewMiddleware(st, cfg.JWTSecret, nil)
 	authSvc := auth.NewService(cfg, st, nil, nil, nil)
@@ -223,6 +224,7 @@ func TestRealtimeRejectsWhitespacePaddedQueryTokens(t *testing.T) {
 	}
 
 	cfg := config.Default()
+	cfg.AllowPublicRegistration = true
 	cfg.Argon2MemoryKB = 4096
 	mw := auth.NewMiddleware(st, cfg.JWTSecret, nil)
 	authSvc := auth.NewService(cfg, st, nil, nil, nil)

@@ -29,6 +29,7 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -46,8 +47,22 @@ fun OnboardingScreen(
     uiState: AppUiState,
     viewModel: AppViewModel,
 ) {
-    var roleSelection by remember { mutableIntStateOf(0) } // 0 = Guardian, 1 = Guarded
-    var authTab by remember { mutableIntStateOf(0) } // 0 = Login, 1 = Register
+    var roleSelection by remember { mutableIntStateOf(0) } // 0 = 家长端, 1 = 被控端
+    var authTab by remember { mutableIntStateOf(0) } // 0 = 登录, 1 = 注册
+
+    val registrationEnabled = uiState.healthInfo?.registrationEnabled == true
+
+    LaunchedEffect(uiState.serverUrl) {
+        if (uiState.serverUrl.isNotBlank()) {
+            viewModel.checkServerHealth(silent = true)
+        }
+    }
+
+    LaunchedEffect(registrationEnabled) {
+        if (!registrationEnabled && authTab != 0) {
+            authTab = 0
+        }
+    }
 
     var serverUrlInput by remember(uiState.serverUrl) { mutableStateOf(uiState.serverUrl) }
     var email by remember { mutableStateOf("") }
@@ -56,7 +71,7 @@ fun OnboardingScreen(
     var groupName by remember { mutableStateOf("") }
 
     var pairCode by remember { mutableStateOf("") }
-    var deviceName by remember { mutableStateOf("Android Device") }
+    var deviceName by remember { mutableStateOf("我的设备") }
 
     Scaffold(
         topBar = {
@@ -67,7 +82,7 @@ fun OnboardingScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         YueGuardLogoMark(size = 32.dp)
-                        Text("YueGuard")
+                        Text("月宝守护")
                     }
                 },
             )
@@ -81,18 +96,7 @@ fun OnboardingScreen(
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Text(
-                text = "Unified Guardian & Guarded App",
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                text = "Low-power app usage control, zero-standby-network telemetry, and instant interruption alerts.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            // Server URL & Connectivity Card
+            // Server URL Card
             ElevatedCard(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.elevatedCardColors(
@@ -104,7 +108,7 @@ fun OnboardingScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        text = "Backend Server",
+                        text = "服务器",
                         style = MaterialTheme.typography.titleMedium,
                     )
                     OutlinedTextField(
@@ -113,15 +117,16 @@ fun OnboardingScreen(
                             serverUrlInput = it
                             viewModel.updateServerUrl(it)
                         },
-                        label = { Text("Server URL (e.g. http://192.168.1.10:8080)") },
+                        label = { Text("服务器地址") },
+                        placeholder = { Text("http://192.168.1.10:8080") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     FilledTonalButton(
-                        onClick = { viewModel.checkServerHealth() },
+                        onClick = { viewModel.checkServerHealth(silent = false) },
                         enabled = !uiState.isLoading && serverUrlInput.isNotBlank(),
                     ) {
-                        Text("Test /healthz Connection")
+                        Text("测试连接")
                     }
                 }
             }
@@ -146,7 +151,7 @@ fun OnboardingScreen(
                         IconButton(onClick = { viewModel.clearBannerMessages() }) {
                             Icon(
                                 imageVector = Icons.Filled.Close,
-                                contentDescription = "Dismiss error",
+                                contentDescription = "关闭",
                                 tint = MaterialTheme.colorScheme.onErrorContainer,
                             )
                         }
@@ -174,7 +179,7 @@ fun OnboardingScreen(
                         IconButton(onClick = { viewModel.clearBannerMessages() }) {
                             Icon(
                                 imageVector = Icons.Filled.Close,
-                                contentDescription = "Dismiss status",
+                                contentDescription = "关闭",
                                 tint = MaterialTheme.colorScheme.onSecondaryContainer,
                             )
                         }
@@ -184,7 +189,7 @@ fun OnboardingScreen(
 
             // Dual-Role Chooser
             Text(
-                text = "Choose Device Role",
+                text = "选择设备角色",
                 style = MaterialTheme.typography.titleMedium,
             )
             Row(
@@ -194,19 +199,18 @@ fun OnboardingScreen(
                 FilterChip(
                     selected = roleSelection == 0,
                     onClick = { roleSelection = 0 },
-                    label = { Text("Guardian Mode (管控端)") },
+                    label = { Text("管控端") },
                     modifier = Modifier.weight(1f),
                 )
                 FilterChip(
                     selected = roleSelection == 1,
                     onClick = { roleSelection = 1 },
-                    label = { Text("Guarded Mode (被控端)") },
+                    label = { Text("被控端") },
                     modifier = Modifier.weight(1f),
                 )
             }
 
             if (roleSelection == 0) {
-                // Guardian Auth Card
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -215,39 +219,47 @@ fun OnboardingScreen(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        TabRow(selectedTabIndex = authTab) {
-                            Tab(selected = authTab == 0, onClick = { authTab = 0 }, text = { Text("Sign In") })
-                            Tab(selected = authTab == 1, onClick = { authTab = 1 }, text = { Text("Create Account") })
+                        if (registrationEnabled) {
+                            TabRow(selectedTabIndex = authTab) {
+                                Tab(selected = authTab == 0, onClick = { authTab = 0 }, text = { Text("登录") })
+                                Tab(selected = authTab == 1, onClick = { authTab = 1 }, text = { Text("注册") })
+                            }
+                        } else {
+                            Text(
+                                text = "登录管控端",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
                         }
 
                         OutlinedTextField(
                             value = email,
                             onValueChange = { email = it },
-                            label = { Text("Email") },
+                            label = { Text("邮箱") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
                             value = password,
                             onValueChange = { password = it },
-                            label = { Text(if (authTab == 1) "Password (min 8 chars)" else "Password") },
+                            label = { Text(if (authTab == 1) "密码（至少 8 位）" else "密码") },
                             singleLine = true,
                             visualTransformation = PasswordVisualTransformation(),
                             modifier = Modifier.fillMaxWidth(),
                         )
 
-                        if (authTab == 1) {
+                        if (registrationEnabled && authTab == 1) {
                             OutlinedTextField(
                                 value = displayName,
                                 onValueChange = { displayName = it },
-                                label = { Text("Display Name (required)") },
+                                label = { Text("昵称") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             OutlinedTextField(
                                 value = groupName,
                                 onValueChange = { groupName = it },
-                                label = { Text("Guard Group Name (optional)") },
+                                label = { Text("家庭名称（选填）") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -255,25 +267,24 @@ fun OnboardingScreen(
 
                         Button(
                             modifier = Modifier.fillMaxWidth(),
-                            enabled = !uiState.isLoading && email.isNotBlank() && if (authTab == 0) {
+                            enabled = !uiState.isLoading && email.isNotBlank() && if (!registrationEnabled || authTab == 0) {
                                 password.isNotBlank()
                             } else {
                                 password.length >= 8 && displayName.isNotBlank()
                             },
                             onClick = {
-                                if (authTab == 0) {
+                                if (!registrationEnabled || authTab == 0) {
                                     viewModel.guardianLogin(email, password)
                                 } else {
                                     viewModel.guardianRegister(email, password, displayName, groupName)
                                 }
                             },
                         ) {
-                            Text(if (authTab == 0) "Sign In to Guardian Mode" else "Register & Open Guardian Mode")
+                            Text(if (!registrationEnabled || authTab == 0) "登录" else "注册并登录")
                         }
                     }
                 }
             } else {
-                // Guarded Pairing Claim Card
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -283,25 +294,22 @@ fun OnboardingScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Text(
-                            text = "Pair Guarded Device",
+                            text = "绑定设备",
                             style = MaterialTheme.typography.titleMedium,
-                        )
-                        Text(
-                            text = "Enter the single-use pairing code generated in Guardian Settings.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = FontWeight.SemiBold,
                         )
                         OutlinedTextField(
                             value = pairCode,
                             onValueChange = { pairCode = it.uppercase() },
-                            label = { Text("Pairing Code (e.g. YUE-ABCD-12)") },
+                            label = { Text("配对码") },
+                            placeholder = { Text("YUE-XXXX-XX") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
                             value = deviceName,
                             onValueChange = { deviceName = it },
-                            label = { Text("Device Name") },
+                            label = { Text("设备名称") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -310,7 +318,7 @@ fun OnboardingScreen(
                             enabled = !uiState.isLoading && pairCode.isNotBlank() && deviceName.isNotBlank(),
                             onClick = { viewModel.pairGuardedDevice(pairCode, deviceName) },
                         ) {
-                            Text("Pair & Activate Guarded Shield")
+                            Text("绑定并开启守护")
                         }
                     }
                 }

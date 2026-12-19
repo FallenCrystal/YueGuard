@@ -73,6 +73,7 @@ func TestExtProofZeroCoreChange8LayerContract(t *testing.T) {
 			t.Fatalf("migrate: %v", err)
 		}
 		cfg := config.Default()
+	cfg.AllowPublicRegistration = true
 		cfg.DBPath = dbPath
 		srv, err := server.New(ctx, cfg, st)
 		if err != nil {
@@ -115,6 +116,7 @@ func TestExtProofZeroCoreChange8LayerContract(t *testing.T) {
 	}
 
 	cfg := config.Default()
+	cfg.AllowPublicRegistration = true
 	cfg.DBPath = dbPath
 	cfg.JWTSecret = "test-extproof-secret"
 	cfg.HeartbeatIntervalSec = 5

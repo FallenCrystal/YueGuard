@@ -134,6 +134,7 @@ data class HealthResponse(
     @SerialName("uptime_sec") val uptimeSec: Long = 0,
     val db: String = "ok",
     @SerialName("registered_modules") val registeredModules: List<String> = emptyList(),
+    @SerialName("registration_enabled") val registrationEnabled: Boolean = false,
 )
 
 @Serializable
@@ -589,6 +590,11 @@ data class AckAllResponse(
 )
 
 @Serializable
+data class DeleteAlertsResponse(
+    val deleted: Int = 0,
+)
+
+@Serializable
 data class ModuleDescriptor(
     val id: String = "",
     val name: String = "",
@@ -955,6 +961,14 @@ data class AlertAcknowledgedPayload(
     val isAckAll: Boolean
         get() = (acknowledgedAll == true) || (ackAll == true)
 }
+
+@Serializable
+data class AlertClearedPayload(
+    @SerialName("group_id") val groupId: String = "",
+    @SerialName("cleared_at") val clearedAt: String = "",
+    @SerialName("cleared_by") val clearedBy: String? = null,
+    val deleted: Int = 0,
+)
 
 @Serializable
 data class UnlockRequestCreatedPayload(
