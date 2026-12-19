@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.view.accessibility.AccessibilityEvent
 import android.view.inputmethod.InputMethodManager
-import com.yueguard.android.engine.Decision
 import com.yueguard.android.engine.EvalResult
 import java.lang.ref.WeakReference
 
@@ -94,12 +93,6 @@ class YueGuardAccessibilityService : AccessibilityService() {
     fun enforceBlockOverlay(packageId: String, displayName: String, result: EvalResult) {
         // Reset dedup cache so returning to the blocked app always triggers a fresh evaluation.
         lastObservedPackage = null
-        if (result.decision == Decision.HARD_BLOCK) {
-            try {
-                performGlobalAction(GLOBAL_ACTION_HOME)
-            } catch (_: Exception) {
-            }
-        }
         val intent = LockShieldActivity.createIntent(
             context = this,
             packageId = packageId,
