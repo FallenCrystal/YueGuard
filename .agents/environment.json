@@ -1,0 +1,3 @@
+{
+  "install": "set -euo pipefail; make build && (cd backend && GOTOOLCHAIN=local go mod download) && bash tests/e2e/run_e2e.sh --version"
+}

@@ -1,5 +1,6 @@
-# Agent coordination metadata (never commit)
-.agents/
+# Agent coordination metadata (never commit, except shared environment config)
+.agents/*
+!.agents/environment.json
 
 # Go binaries, coverage, and test outputs
 backend/bin/
