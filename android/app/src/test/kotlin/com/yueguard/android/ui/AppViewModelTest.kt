@@ -925,5 +925,47 @@ class AppViewModelTest {
             vm.dispose()
         }
     }
+
+    @Test
+    fun guardedVisibilityTogglesPersistAcrossViewModelRecreation() {
+        store.saveCredentials(
+            CredentialsFile(
+                paired = true,
+                deviceId = "dev_vis",
+                groupId = "grp_1",
+                deviceName = "Guarded Phone",
+                deviceToken = "ygd_vis",
+            )
+        )
+        val vm1 = AppViewModel(store, client, coordinator, scope)
+        try {
+            assertEquals(AppMode.GUARDED, vm1.state.value.appMode)
+            assertFalse(vm1.state.value.persistentNotification)
+            assertFalse(vm1.state.value.hideFromRecents)
+
+            vm1.setPersistentNotification(true)
+            vm1.setHideFromRecents(true)
+
+            assertTrue(vm1.state.value.persistentNotification)
+            assertTrue(vm1.state.value.hideFromRecents)
+            assertTrue(store.loadAppSettings().persistentNotification)
+            assertTrue(store.loadAppSettings().hideFromRecents)
+        } finally {
+            vm1.dispose()
+        }
+
+        val vm2 = AppViewModel(store, client, coordinator, scope)
+        try {
+            assertTrue(vm2.state.value.persistentNotification)
+            assertTrue(vm2.state.value.hideFromRecents)
+
+            vm2.setPersistentNotification(false)
+            assertFalse(vm2.state.value.persistentNotification)
+            assertFalse(store.loadAppSettings().persistentNotification)
+            assertTrue(store.loadAppSettings().hideFromRecents)
+        } finally {
+            vm2.dispose()
+        }
+    }
 }
 

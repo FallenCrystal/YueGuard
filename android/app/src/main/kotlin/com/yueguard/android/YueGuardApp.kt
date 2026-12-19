@@ -8,6 +8,7 @@ import com.yueguard.android.engine.NetworkGate
 import com.yueguard.android.guard.AndroidExitInfoInspector
 import com.yueguard.android.guard.AndroidUsageSource
 import com.yueguard.android.guard.GuardCoordinator
+import com.yueguard.android.guard.GuardKeepAliveService
 import com.yueguard.android.guard.GuardServiceLocator
 import com.yueguard.android.guard.StandbyController
 import com.yueguard.android.guard.StandbyReceiver
@@ -65,6 +66,9 @@ class YueGuardApp : Application() {
         GuardServiceLocator.standbyController = standbyController
 
         standbyReceiver = StandbyReceiver.registerDynamic(this)
+
+        // Sync optional keep-alive foreground notification (strictly zero network I/O).
+        GuardKeepAliveService.syncFromStore(this, localStore)
 
         // Check PowerManager BEFORE calling startIfPaired(): if booted with screen OFF or in Doze,
         // synchronize StandbyController and enter STANDBY_SILENT immediately (strictly 0 network packets!).

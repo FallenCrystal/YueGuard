@@ -110,6 +110,8 @@ data class AppSettingsFile(
     @SerialName("app_mode") val appMode: String = "ONBOARDING",
     @SerialName("theme_mode") val themeMode: String = "SYSTEM",
     @SerialName("dynamic_color") val dynamicColor: Boolean = false,
+    @SerialName("persistent_notification") val persistentNotification: Boolean = false,
+    @SerialName("hide_from_recents") val hideFromRecents: Boolean = false,
 )
 
 /**

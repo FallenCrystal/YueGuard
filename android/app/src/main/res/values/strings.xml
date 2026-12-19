@@ -3,4 +3,8 @@
     <string name="app_name">月宝守护</string>
     <string name="accessibility_service_label">月宝守护前台应用监测</string>
     <string name="accessibility_service_description">用于检测当前使用的应用以执行时长限制，不会读取屏幕内容。</string>
+    <string name="keep_alive_channel_name">守护状态通知</string>
+    <string name="keep_alive_channel_description">在通知栏显示月宝守护运行状态，帮助保持后台稳定。</string>
+    <string name="keep_alive_notification_title">月宝守护运行中</string>
+    <string name="keep_alive_notification_text">守护服务已在后台运行</string>
 </resources>

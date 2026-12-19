@@ -1,8 +1,12 @@
 package com.yueguard.android.ui
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -25,14 +29,16 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,14 +47,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.yueguard.android.engine.GateState
-import com.yueguard.android.engine.PolicyEvaluator
-import com.yueguard.android.guard.OfflineUnlockResult
+import com.yueguard.android.guard.GuardKeepAliveService
 import com.yueguard.android.guard.PinVerifyUiResult
-import java.time.DayOfWeek
-import java.time.LocalDate
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -58,19 +64,36 @@ fun GuardedScreen(
     viewModel: AppViewModel,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val snap = uiState.guardSnapshot
 
     var pairCode by remember { mutableStateOf("") }
     var deviceName by remember { mutableStateOf("我的设备") }
 
-    var showOfflineUnlockDialog by remember { mutableStateOf(false) }
-    var offlineUnlockError by remember { mutableStateOf<String?>(null) }
-
-    var pinDialogPurpose by remember { mutableStateOf<String?>(null) } // "switch" | "unpair"
+    var showUnpairPinDialog by remember { mutableStateOf(false) }
     var pinDialogError by remember { mutableStateOf<String?>(null) }
     var pinBusy by remember { mutableStateOf(false) }
-    var localBanner by remember { mutableStateOf<String?>(null) }
+
+    var hasNotifPermission by remember {
+        mutableStateOf(GuardKeepAliveService.hasNotificationPermission(context))
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasNotifPermission = GuardKeepAliveService.hasNotificationPermission(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        hasNotifPermission = granted
+    }
 
     Scaffold(
         topBar = {
@@ -86,7 +109,12 @@ fun GuardedScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = { viewModel.refreshGuardedPermissions() }) {
+                    IconButton(
+                        onClick = {
+                            viewModel.refreshGuardedPermissions()
+                            hasNotifPermission = GuardKeepAliveService.hasNotificationPermission(context)
+                        },
+                    ) {
                         Icon(Icons.Filled.Refresh, contentDescription = "刷新")
                     }
                 },
@@ -100,8 +128,7 @@ fun GuardedScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            val bannerText = localBanner ?: uiState.statusMessage
-            if (!bannerText.isNullOrBlank()) {
+            if (!uiState.statusMessage.isNullOrBlank()) {
                 item {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -114,17 +141,12 @@ fun GuardedScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = bannerText,
+                                text = uiState.statusMessage,
                                 modifier = Modifier.weight(1f),
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                                 style = MaterialTheme.typography.bodySmall,
                             )
-                            IconButton(
-                                onClick = {
-                                    localBanner = null
-                                    viewModel.clearBannerMessages()
-                                },
-                            ) {
+                            IconButton(onClick = { viewModel.clearBannerMessages() }) {
                                 Icon(
                                     imageVector = Icons.Filled.Close,
                                     contentDescription = "关闭",
@@ -214,29 +236,20 @@ fun GuardedScreen(
                         modifier = Modifier.fillMaxWidth(),
                         colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text("守护状态", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                                PresenceStateBadge(snap.presenceState)
-                            }
-                            val activeLabel = snap.activeApp?.let { viewModel.guardCoordinator.displayNameForPackage(it) } ?: "无"
-                            Text(
-                                text = "当前应用：$activeLabel",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            Text("守护状态", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            PresenceStateBadge(snap.presenceState)
                         }
                     }
                 }
 
-                // 2. 所需权限
+                // 2. 系统权限
                 item {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -278,77 +291,67 @@ fun GuardedScreen(
                     }
                 }
 
-                // 3. 今日使用限额
+                // 3. 运行设置
                 item {
-                    val isWeekend = remember {
-                        val dow = LocalDate.now().dayOfWeek
-                        dow == DayOfWeek.SATURDAY || dow == DayOfWeek.SUNDAY
-                    }
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                     ) {
                         Column(
                             modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text("今日使用", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                                FilledTonalButton(
-                                    onClick = {
-                                        offlineUnlockError = null
-                                        showOfflineUnlockDialog = true
-                                    },
+                            Text("运行设置", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            ToggleSettingRow(
+                                title = "通知常驻",
+                                description = "在通知栏显示守护状态，提升后台稳定性",
+                                checked = uiState.persistentNotification,
+                                onCheckedChange = { enabled ->
+                                    viewModel.setPersistentNotification(enabled)
+                                    if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                        !GuardKeepAliveService.hasNotificationPermission(context)
+                                    ) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    }
+                                },
+                            )
+                            if (uiState.persistentNotification && !hasNotifPermission) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text("输入解锁码")
-                                }
-                            }
-                            if (snap.dailyAppUsedMs.isEmpty()) {
-                                Text(
-                                    text = "今日暂无使用记录",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            } else {
-                                snap.dailyAppUsedMs.entries.sortedByDescending { it.value }.take(6).forEach { (pkg, usedMs) ->
-                                    val appName = viewModel.guardCoordinator.displayNameForPackage(pkg)
-                                    val limitSec = PolicyEvaluator.computeEffectiveDailyLimitSec(
-                                        packageId = pkg,
-                                        category = viewModel.guardCoordinator.categoryForPackage(pkg),
-                                        isWeekend = isWeekend,
-                                        bundle = snap.policyBundle,
-                                        appGroups = snap.appGroups,
+                                    Text(
+                                        text = "未授予通知权限，系统可能不显示常驻通知",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.weight(1f),
                                     )
-                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                        ) {
-                                            Text(appName, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
-                                            Text(
-                                                text = formatDurationMs(usedMs) +
-                                                    (limitSec?.let { " / ${formatDurationSec(it)}" } ?: ""),
-                                                style = MaterialTheme.typography.labelSmall,
-                                            )
-                                        }
-                                        if (limitSec != null && limitSec > 0L) {
-                                            LinearProgressIndicator(
-                                                progress = { ((usedMs / 1000f) / limitSec.toFloat()).coerceIn(0f, 1f) },
-                                                modifier = Modifier.fillMaxWidth(),
-                                            )
-                                        }
+                                    TextButton(
+                                        onClick = {
+                                            runCatching {
+                                                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                                }
+                                                context.startActivity(intent)
+                                            }
+                                        },
+                                    ) {
+                                        Text("去开启")
                                     }
                                 }
                             }
+                            ToggleSettingRow(
+                                title = "从后台隐藏",
+                                description = "在多任务列表中隐藏，仍可从桌面图标或常驻通知打开",
+                                checked = uiState.hideFromRecents,
+                                onCheckedChange = { enabled -> viewModel.setHideFromRecents(enabled) },
+                            )
                         }
                     }
                 }
 
-                // 4. 管理操作
+                // 4. 家长管理
                 item {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -359,21 +362,12 @@ fun GuardedScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Text("家长管理", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                            OutlinedButton(
-                                modifier = Modifier.fillMaxWidth(),
-                                onClick = {
-                                    pinDialogError = null
-                                    pinDialogPurpose = "switch"
-                                },
-                            ) {
-                                Text("切换为管控端")
-                            }
                             Button(
                                 modifier = Modifier.fillMaxWidth(),
                                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                                 onClick = {
                                     pinDialogError = null
-                                    pinDialogPurpose = "unpair"
+                                    showUnpairPinDialog = true
                                 },
                             ) {
                                 Text("解除绑定")
@@ -385,33 +379,15 @@ fun GuardedScreen(
         }
     }
 
-    if (showOfflineUnlockDialog) {
-        OfflineUnlockDialog(
-            errorMessage = offlineUnlockError,
-            onDismiss = { showOfflineUnlockDialog = false },
-            onSubmitCode = { code ->
-                when (val res = viewModel.redeemOfflineCodeInGuarded(code)) {
-                    is OfflineUnlockResult.Success -> {
-                        showOfflineUnlockDialog = false
-                        localBanner = "已解锁，可用 ${res.durationBucketMin} 分钟"
-                    }
-                    is OfflineUnlockResult.AlreadyUsed -> offlineUnlockError = res.reason
-                    is OfflineUnlockResult.Invalid -> offlineUnlockError = res.reason
-                }
-            },
-        )
-    }
-
-    val activePurpose = pinDialogPurpose
-    if (activePurpose != null) {
+    if (showUnpairPinDialog) {
         PinVerificationDialog(
-            title = if (activePurpose == "unpair") "解除绑定" else "切换模式",
+            title = "解除绑定",
             subtitle = "请输入家长端设置的保护密码。",
             errorMessage = pinDialogError,
             isBusy = pinBusy,
-            onDismiss = { pinDialogPurpose = null },
+            onDismiss = { showUnpairPinDialog = false },
             onSubmitPin = { pin ->
-                if (activePurpose == "unpair" && snap.gateState != GateState.ACTIVE_ONLINE) {
+                if (snap.gateState != GateState.ACTIVE_ONLINE) {
                     pinDialogError = "当前处于待机状态，请亮屏联网后再解绑。"
                     return@PinVerificationDialog
                 }
@@ -422,12 +398,8 @@ fun GuardedScreen(
                     pinBusy = false
                     when (res) {
                         is PinVerifyUiResult.Valid -> {
-                            pinDialogPurpose = null
-                            if (activePurpose == "unpair") {
-                                viewModel.unpairGuardedDevice(pin)
-                            } else {
-                                viewModel.switchToOnboardingAfterPinVerified()
-                            }
+                            showUnpairPinDialog = false
+                            viewModel.unpairGuardedDevice(pin)
                         }
                         is PinVerifyUiResult.Invalid -> {
                             pinDialogError = "密码错误，还可尝试 ${res.attemptsRemaining} 次"
@@ -444,6 +416,36 @@ fun GuardedScreen(
                     }
                 }
             },
+        )
+    }
+}
+
+@Composable
+private fun ToggleSettingRow(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            Text(
+                text = description,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
         )
     }
 }

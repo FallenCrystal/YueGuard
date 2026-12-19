@@ -196,6 +196,9 @@ class StandbyReceiver : BroadcastReceiver() {
                 }
             }
             Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> {
+                GuardServiceLocator.localStore?.let { store ->
+                    GuardKeepAliveService.syncFromStore(context, store)
+                }
                 val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
                 if (pm != null && (!pm.isInteractive || pm.isDeviceIdleMode)) {
                     // Device booted with screen off or Doze: synchronize controller AND keep NetworkGate

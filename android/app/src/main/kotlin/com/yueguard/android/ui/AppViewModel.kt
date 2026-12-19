@@ -60,6 +60,8 @@ data class AppUiState(
     val appMode: AppMode = AppMode.ONBOARDING,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = false,
+    val persistentNotification: Boolean = false,
+    val hideFromRecents: Boolean = false,
     val isLoading: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
@@ -165,6 +167,8 @@ class AppViewModel(
                 appMode = initialMode,
                 themeMode = initialTheme,
                 dynamicColor = settings.dynamicColor,
+                persistentNotification = settings.persistentNotification,
+                hideFromRecents = settings.hideFromRecents,
                 guardianUser = if (initialMode == AppMode.GUARDIAN) gSession.user else null,
                 guardianGroup = if (initialMode == AppMode.GUARDIAN) gSession.group else null,
                 guardSnapshot = guardCoordinator.uiState.value,
@@ -230,6 +234,16 @@ class AppViewModel(
         persistSettings()
     }
 
+    fun setPersistentNotification(enabled: Boolean) {
+        _state.update { it.copy(persistentNotification = enabled) }
+        persistSettings()
+    }
+
+    fun setHideFromRecents(enabled: Boolean) {
+        _state.update { it.copy(hideFromRecents = enabled) }
+        persistSettings()
+    }
+
     private fun persistSettings() {
         val cur = _state.value
         localStore.saveAppSettings(
@@ -238,6 +252,8 @@ class AppViewModel(
                 appMode = cur.appMode.name,
                 themeMode = cur.themeMode.name,
                 dynamicColor = cur.dynamicColor,
+                persistentNotification = cur.persistentNotification,
+                hideFromRecents = cur.hideFromRecents,
             )
         )
     }

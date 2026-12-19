@@ -126,4 +126,27 @@ class LocalStoreTest {
         assertTrue(store.loadCredentials().paired)
         assertEquals("ygd_token", store.loadCredentials().deviceToken)
     }
+
+    @Test
+    fun appSettingsDefaultsAndPersistsGuardedVisibilityToggles() {
+        // Legacy JSON missing the new fields must deserialize cleanly with false defaults.
+        File(tempDir, "app_settings.json").writeText(
+            """{"server_url":"http://example.com","app_mode":"GUARDED"}""",
+            Charsets.UTF_8,
+        )
+        val legacy = store.loadAppSettings()
+        assertEquals("http://example.com", legacy.serverUrl)
+        assertFalse(legacy.persistentNotification)
+        assertFalse(legacy.hideFromRecents)
+
+        store.saveAppSettings(
+            legacy.copy(
+                persistentNotification = true,
+                hideFromRecents = true,
+            )
+        )
+        val reloaded = LocalStore(tempDir).loadAppSettings()
+        assertTrue(reloaded.persistentNotification)
+        assertTrue(reloaded.hideFromRecents)
+    }
 }
