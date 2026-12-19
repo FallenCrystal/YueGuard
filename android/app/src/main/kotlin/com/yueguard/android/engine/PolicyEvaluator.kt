@@ -7,14 +7,16 @@ import com.yueguard.android.net.TemporaryGrant
 import com.yueguard.android.net.parseInstantUtcMs
 import java.time.DayOfWeek
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.contentOrNull
 
 enum class Decision {
     ALLOW,
@@ -24,24 +26,23 @@ enum class Decision {
 }
 
 object RuleTypes {
+    const val ALLOWLIST = "allowlist"
+    const val BLOCKLIST = "blocklist"
     const val DAILY_QUOTA = "daily_quota"
     const val SESSION_LIMIT = "session_limit"
-    const val SCHEDULE_BLOCK = "schedule_block"
-    const val APP_BLOCK = "app_block"
-    const val WHITELIST = "whitelist"
 }
 
 enum class TargetType(val wireValue: String) {
     PACKAGE("package"),
+    PACKAGES("packages"),
     APP_GROUP("app_group"),
-    CATEGORY("category"),
     GLOBAL("global");
 
     companion object {
         fun fromWire(value: String): TargetType? = when (value.trim().lowercase()) {
             "package" -> PACKAGE
+            "packages" -> PACKAGES
             "app_group" -> APP_GROUP
-            "category" -> CATEGORY
             "global" -> GLOBAL
             else -> null
         }
@@ -69,49 +70,98 @@ enum class RuleAction(val wireValue: String) {
     }
 }
 
+enum class QuotaMode(val wireValue: String) {
+    SHARED("shared"),
+    PER_APP("per_app");
+
+    companion object {
+        fun fromWire(value: String): QuotaMode? = when (value.trim().lowercase()) {
+            "", "shared" -> SHARED
+            "per_app" -> PER_APP
+            else -> null
+        }
+    }
+}
+
+enum class RuleDateStatus {
+    PERMANENT,
+    ACTIVE,
+    UPCOMING,
+    EXPIRED,
+}
+
 data class RuleTarget(
     val type: TargetType,
-    val value: String,
+    val value: String = "",
     val packages: List<String> = emptyList(),
 )
 
-data class DailyQuotaPayload(
-    val target: RuleTarget,
-    val weekdayLimitSec: Long,
-    val weekendLimitSec: Long,
-    val warnThresholdsSec: List<Long>,
-    val action: RuleAction,
+data class EffectiveDateRange(
+    val effectiveFrom: String? = null, // YYYY-MM-DD (inclusive local date)
+    val effectiveTo: String? = null,   // YYYY-MM-DD (inclusive local date)
+) {
+    val isTemporary: Boolean get() = !effectiveFrom.isNullOrEmpty() || !effectiveTo.isNullOrEmpty()
+
+    fun containsDate(localDate: String): Boolean {
+        if (!effectiveFrom.isNullOrEmpty() && localDate < effectiveFrom) return false
+        if (!effectiveTo.isNullOrEmpty() && localDate > effectiveTo) return false
+        return true
+    }
+
+    fun statusOn(todayDate: String): RuleDateStatus = when {
+        !isTemporary -> RuleDateStatus.PERMANENT
+        !effectiveFrom.isNullOrEmpty() && todayDate < effectiveFrom -> RuleDateStatus.UPCOMING
+        !effectiveTo.isNullOrEmpty() && todayDate > effectiveTo -> RuleDateStatus.EXPIRED
+        else -> RuleDateStatus.ACTIVE
+    }
+}
+
+data class TimeWindow(
+    val daysOfWeek: List<Int> = listOf(1, 2, 3, 4, 5, 6, 7),
+    val hasTimeWindow: Boolean = false,
+    val startLocalTime: String = "",
+    val endLocalTime: String = "",
+    val startMin: Int = 0,
+    val endMin: Int = 0,
 )
 
-data class SessionLimitPayload(
+data class AllowlistPayload(
     val target: RuleTarget,
-    val maxContinuousSec: Long,
-    val cooldownSec: Long,
-    val warnThresholdsSec: List<Long>,
-    val action: RuleAction,
+    val schedule: TimeWindow,
+    val dateRange: EffectiveDateRange,
+    val bypassQuotas: Boolean,
+    val label: String,
 )
 
-data class ScheduleBlockPayload(
+data class BlocklistPayload(
     val target: RuleTarget,
-    val daysOfWeek: List<Int>,
-    val startLocalTime: String,
-    val endLocalTime: String,
-    val startMin: Int,
-    val endMin: Int,
+    val schedule: TimeWindow,
+    val dateRange: EffectiveDateRange,
     val action: RuleAction,
     val label: String,
 )
 
-data class AppBlockPayload(
+data class DailyQuotaPayload(
     val target: RuleTarget,
+    val quotaMode: QuotaMode,
+    val daysOfWeek: List<Int>,
+    val dateRange: EffectiveDateRange,
+    val weekdayLimitSec: Long,
+    val weekendLimitSec: Long,
+    val warnThresholdsSec: List<Long>,
     val action: RuleAction,
-    val reason: String,
+    val label: String,
 )
 
-data class WhitelistPayload(
+data class SessionLimitPayload(
     val target: RuleTarget,
-    val alwaysAllowed: Boolean,
-    val reason: String,
+    val daysOfWeek: List<Int>,
+    val dateRange: EffectiveDateRange,
+    val maxContinuousSec: Long,
+    val cooldownSec: Long,
+    val warnThresholdsSec: List<Long>,
+    val action: RuleAction,
+    val label: String,
 )
 
 class RuleValidationException(message: String) : IllegalArgumentException(message)
@@ -142,6 +192,7 @@ val STANDARD_CATEGORIES: List<String> = listOf(
 )
 
 private val CATEGORY_REGEX = Regex("^[a-z][a-z0-9_-]{0,31}$")
+private val DATE_FMT: DateTimeFormatter = DateTimeFormatter.ISO_LOCAL_DATE
 
 fun normalizeCategory(raw: String?): String = raw?.trim()?.lowercase() ?: ""
 
@@ -152,12 +203,12 @@ fun isValidCategory(raw: String?): Boolean {
 
 data class EvalInput(
     val packageId: String,
-    val category: String = "other",
     val nowUtcMs: Long,
     val serverSkewMs: Long = 0L,
     val timezoneOffsetMin: Int = 0,
     val packageUsedTodaySec: Long = 0L,
-    val categoryUsedTodaySec: Map<String, Long> = emptyMap(),
+    val packageUsedTodayMap: Map<String, Long> = emptyMap(),
+    val packageUsedTodayMsMap: Map<String, Long> = emptyMap(),
     val groupUsedTodaySec: Map<String, Long> = emptyMap(),
     val globalUsedTodaySec: Long = 0L,
     val continuousSessionSec: Long = 0L,
@@ -182,13 +233,15 @@ data class EvalResult(
 )
 
 /**
- * Pure-Kotlin 9-tier deterministic policy evaluator & rule validator matching
+ * Pure-Kotlin 7-tier deterministic policy evaluator & rule validator matching
  * `backend/internal/modules/appusage/eval/{rules,evaluator}.go` line-for-line.
  */
 object PolicyEvaluator {
 
     private const val MAX_DAY_SEC = 86_400L
     private const val MAX_WARN_THRESHOLDS = 10
+    private const val MAX_TARGET_PACKAGES = 500
+    private val ALL_ISO_WEEKDAYS = listOf(1, 2, 3, 4, 5, 6, 7)
 
     // --- Strict JSON Parsing Helpers ---
 
@@ -220,18 +273,24 @@ object PolicyEvaluator {
         return prim.booleanOrNull ?: throw RuleValidationException("field '$key' must be a boolean")
     }
 
-    private fun parseStringList(el: JsonElement?, fieldName: String): List<String> {
+    private fun parsePackageList(el: JsonElement?, fieldName: String): List<String> {
         if (el == null || el is JsonNull) return emptyList()
         val arr = el as? JsonArray ?: throw RuleValidationException("field '$fieldName' must be an array of strings")
+        if (arr.size > MAX_TARGET_PACKAGES) {
+            throw RuleValidationException("field '$fieldName' exceeds max $MAX_TARGET_PACKAGES items")
+        }
         val seen = LinkedHashSet<String>()
         for (item in arr) {
             if (item is JsonNull) continue
             val prim = item as? JsonPrimitive ?: throw RuleValidationException("field '$fieldName' elements must be strings")
             if (!prim.isString) throw RuleValidationException("field '$fieldName' elements must be strings")
             val trimmed = prim.content.trim()
-            if (trimmed.isNotEmpty()) {
-                seen.add(trimmed)
+            if (trimmed.isEmpty()) continue
+            val cp = trimmed.codePointCount(0, trimmed.length)
+            if (cp > 255 || trimmed.any { it == ' ' || it == '\t' || it == '\r' || it == '\n' }) {
+                throw RuleValidationException("invalid package ID '$trimmed' in '$fieldName'")
             }
+            seen.add(trimmed)
         }
         return seen.toList()
     }
@@ -280,6 +339,91 @@ object PolicyEvaluator {
         return hh * 60 + mm
     }
 
+    private fun parseDateYYYYMMDD(raw: String?, field: String): String? {
+        val s = raw?.trim().orEmpty()
+        if (s.isEmpty()) return null
+        if (s.length != 10) {
+            throw RuleValidationException("$field must be formatted as YYYY-MM-DD")
+        }
+        try {
+            LocalDate.parse(s, DATE_FMT)
+        } catch (_: Exception) {
+            throw RuleValidationException("$field must be a valid YYYY-MM-DD date")
+        }
+        return s
+    }
+
+    fun parseEffectiveDateRange(payload: JsonObject): EffectiveDateRange {
+        val from = parseDateYYYYMMDD(payload.stringOrNullStrict("effective_from"), "effective_from")
+        val to = parseDateYYYYMMDD(payload.stringOrNullStrict("effective_to"), "effective_to")
+        if (from != null && to != null && from > to) {
+            throw RuleValidationException("effective_from must be on or before effective_to")
+        }
+        return EffectiveDateRange(from, to)
+    }
+
+    fun parseOptionalDaysOfWeek(payload: JsonObject): List<Int> {
+        val el = payload["days_of_week"] ?: return ALL_ISO_WEEKDAYS
+        if (el is JsonNull) return ALL_ISO_WEEKDAYS
+        val arr = el as? JsonArray ?: throw RuleValidationException("days_of_week must be an array")
+        if (arr.isEmpty()) {
+            throw RuleValidationException("days_of_week must not be empty when specified")
+        }
+        val daysSet = LinkedHashSet<Int>()
+        for (item in arr) {
+            val prim = item as? JsonPrimitive
+                ?: throw RuleValidationException("days_of_week elements must be integers")
+            if (prim.isString || prim.content == "true" || prim.content == "false" ||
+                prim.content.contains('.') || prim.content.contains('e', true)
+            ) {
+                throw RuleValidationException("days_of_week elements must be integers")
+            }
+            val d = prim.content.toIntOrNull()
+                ?: throw RuleValidationException("days_of_week elements must be integers")
+            if (d !in 1..7) {
+                throw RuleValidationException("days_of_week value $d out of range 1..7")
+            }
+            daysSet.add(d)
+        }
+        return daysSet.sorted()
+    }
+
+    fun parseOptionalTimeWindow(payload: JsonObject): TimeWindow {
+        val days = parseOptionalDaysOfWeek(payload)
+        val startStr = payload.stringOrNullStrict("start_local_time")?.trim().orEmpty()
+        val endStr = payload.stringOrNullStrict("end_local_time")?.trim().orEmpty()
+        if (startStr.isEmpty() && endStr.isEmpty()) {
+            return TimeWindow(daysOfWeek = days, hasTimeWindow = false)
+        }
+        if (startStr.isEmpty() || endStr.isEmpty()) {
+            throw RuleValidationException("both start_local_time and end_local_time are required when specifying a time window")
+        }
+        val startMin = parseHHMM(startStr, allow24 = false)
+        val endMin = parseHHMM(endStr, allow24 = true)
+        if (startMin == endMin) {
+            throw RuleValidationException("start_local_time and end_local_time must differ")
+        }
+        return TimeWindow(
+            daysOfWeek = days,
+            hasTimeWindow = true,
+            startLocalTime = startStr,
+            endLocalTime = endStr,
+            startMin = startMin,
+            endMin = endMin,
+        )
+    }
+
+    private fun parseOptionalLabelOrReason(payload: JsonObject): String {
+        for (key in listOf("label", "reason")) {
+            val v = payload.stringOrNullStrict(key)?.trim().orEmpty()
+            if (v.codePointCount(0, v.length) > 256) {
+                throw RuleValidationException("$key exceeds 256 characters")
+            }
+            if (v.isNotEmpty()) return v
+        }
+        return ""
+    }
+
     private fun validateAndNormalizeTarget(
         type: TargetType,
         rawValue: String,
@@ -295,13 +439,16 @@ object PolicyEvaluator {
             }
             TargetType.PACKAGE -> {
                 val cp = v.codePointCount(0, v.length)
-                if (cp !in 1..255) {
-                    throw RuleValidationException("package target value must be 1..255 characters")
-                }
-                if (v.any { it == ' ' || it == '\t' || it == '\r' || it == '\n' }) {
-                    throw RuleValidationException("package target must not contain whitespace")
+                if (cp !in 1..255 || v.any { it == ' ' || it == '\t' || it == '\r' || it == '\n' }) {
+                    throw RuleValidationException("package target value must be 1..255 non-whitespace characters")
                 }
                 RuleTarget(TargetType.PACKAGE, v, emptyList())
+            }
+            TargetType.PACKAGES -> {
+                if (packages.isEmpty()) {
+                    throw RuleValidationException("packages target requires at least one package ID")
+                }
+                RuleTarget(TargetType.PACKAGES, "", packages)
             }
             TargetType.APP_GROUP -> {
                 val cp = v.codePointCount(0, v.length)
@@ -310,18 +457,27 @@ object PolicyEvaluator {
                 }
                 RuleTarget(TargetType.APP_GROUP, v, packages)
             }
-            TargetType.CATEGORY -> {
-                val norm = normalizeCategory(v)
-                if (!isValidCategory(norm)) {
-                    throw RuleValidationException("invalid category '$rawValue'")
-                }
-                RuleTarget(TargetType.CATEGORY, norm, emptyList())
-            }
         }
+    }
+
+    private fun targetsEquivalent(a: RuleTarget, b: RuleTarget): Boolean {
+        if (a.type != b.type || a.value != b.value) return false
+        if (a.type == TargetType.PACKAGES ||
+            (a.type == TargetType.APP_GROUP && a.packages.isNotEmpty() && b.packages.isNotEmpty())
+        ) {
+            return a.packages.sorted() == b.packages.sorted()
+        }
+        return true
     }
 
     fun parseRuleTarget(payload: JsonObject): RuleTarget {
         val parsed = mutableListOf<RuleTarget>()
+
+        // Reject legacy category shorthand explicitly.
+        val rawCat = payload["category"]
+        if (rawCat != null && rawCat !is JsonNull) {
+            throw RuleValidationException("category target is not supported; use package, packages, app_group, or global")
+        }
 
         // Form 1: Canonical `target` (string "*"/"global" or object)
         val targetEl = payload["target"]
@@ -344,16 +500,17 @@ object PolicyEvaluator {
                     val tType = TargetType.fromWire(rawType)
                         ?: throw RuleValidationException("unsupported target.type '$rawType'")
                     val rawVal = targetEl.stringOrNullStrict("value") ?: ""
-                    val pkgs = parseStringList(targetEl["packages"], "target.packages")
+                    var pkgs = parsePackageList(targetEl["packages"], "target.packages")
+                    if (pkgs.isEmpty() && (tType == TargetType.PACKAGES || tType == TargetType.APP_GROUP)) {
+                        pkgs = parsePackageList(payload["packages"], "packages")
+                    }
                     parsed.add(validateAndNormalizeTarget(tType, rawVal, pkgs))
                 }
                 else -> throw RuleValidationException("target must be object or string")
             }
         }
 
-        // Form 2: Flat fields (`target_type` + `target_value` / `target_id`)
-        // Matches Go rules.go:181-203: when target_value is present & non-null, use it directly
-        // without inspecting target_id; only read target_id if target_value is absent/null.
+        // Form 2: Flat fields (`target_type` + `target_value` / `target_id` + optional `packages`)
         val rawTT = payload["target_type"]
         val rawTV = payload["target_value"]
         val rawTID = payload["target_id"]
@@ -372,18 +529,13 @@ object PolicyEvaluator {
                 hasTID -> payload.stringOrNullStrict("target_id")!!
                 else -> ""
             }
-            parsed.add(validateAndNormalizeTarget(tType, rawVal, emptyList()))
+            val pkgs = parsePackageList(payload["packages"], "packages")
+            parsed.add(validateAndNormalizeTarget(tType, rawVal, pkgs))
         }
 
-        // Form 3: Shorthand fields (at most one of package_id / app_group_id / category)
-        // Matches Go rules.go:206-234: present non-null empty shorthand strings MUST be rejected.
-        val shorthandDefs = listOf(
-            "package_id" to TargetType.PACKAGE,
-            "app_group_id" to TargetType.APP_GROUP,
-            "category" to TargetType.CATEGORY,
-        )
+        // Form 3: Shorthand fields (`package_id`, `app_group_id`, or standalone `packages`)
         var shorthandCount = 0
-        for ((key, tType) in shorthandDefs) {
+        for ((key, tType) in listOf("package_id" to TargetType.PACKAGE, "app_group_id" to TargetType.APP_GROUP)) {
             val raw = payload[key]
             if (raw == null || raw is JsonNull) continue
             val v = payload.stringOrNullStrict(key)!!.trim()
@@ -393,39 +545,82 @@ object PolicyEvaluator {
             shorthandCount++
             parsed.add(validateAndNormalizeTarget(tType, v, emptyList()))
         }
-        if (shorthandCount > 1) {
-            throw RuleValidationException("at most one shorthand target (package_id, app_group_id, category) is allowed")
+        if (parsed.isEmpty()) {
+            val rawPkgs = payload["packages"]
+            if (rawPkgs != null && rawPkgs !is JsonNull) {
+                val pkgs = parsePackageList(rawPkgs, "packages")
+                shorthandCount++
+                parsed.add(validateAndNormalizeTarget(TargetType.PACKAGES, "", pkgs))
+            }
         }
-
+        if (shorthandCount > 1) {
+            throw RuleValidationException("at most one shorthand target (package_id, app_group_id, packages) is allowed")
+        }
         if (parsed.isEmpty()) {
             throw RuleValidationException("rule target is required")
         }
 
         val canonical = parsed.first()
         for (i in 1 until parsed.size) {
-            if (parsed[i].type != canonical.type || parsed[i].value != canonical.value) {
+            if (!targetsEquivalent(canonical, parsed[i])) {
                 throw RuleValidationException("conflicting rule target representations")
             }
         }
 
         if (canonical.type == TargetType.APP_GROUP && canonical.packages.isEmpty()) {
-            val topPackages = parseStringList(payload["packages"], "packages")
+            val topPackages = parsePackageList(payload["packages"], "packages")
             if (topPackages.isNotEmpty()) {
                 return canonical.copy(packages = topPackages)
+            }
+        }
+        if (canonical.type != TargetType.APP_GROUP && canonical.type != TargetType.PACKAGES) {
+            val topPkgs = payload["packages"]
+            if (topPkgs != null && topPkgs !is JsonNull) {
+                throw RuleValidationException("packages is only valid for packages or app_group targets")
             }
         }
         return canonical
     }
 
+    fun parseAllowlist(payload: JsonObject): AllowlistPayload {
+        val target = parseRuleTarget(payload)
+        val schedule = parseOptionalTimeWindow(payload)
+        val dateRange = parseEffectiveDateRange(payload)
+        val bypassQuotas = payload.boolOrNullStrict("bypass_quotas") ?: true
+        val label = parseOptionalLabelOrReason(payload)
+        return AllowlistPayload(target, schedule, dateRange, bypassQuotas, label)
+    }
+
+    fun parseBlocklist(payload: JsonObject): BlocklistPayload {
+        val target = parseRuleTarget(payload)
+        val schedule = parseOptionalTimeWindow(payload)
+        val dateRange = parseEffectiveDateRange(payload)
+        val rawAction = payload.stringOrNullStrict("action")?.trim().orEmpty()
+        val action = if (rawAction.isEmpty()) {
+            RuleAction.HARD_BLOCK
+        } else {
+            RuleAction.fromWire(rawAction) ?: throw RuleValidationException("invalid action '$rawAction'")
+        }
+        if (action == RuleAction.WARN) {
+            throw RuleValidationException("blocklist does not allow 'warn' action")
+        }
+        val label = parseOptionalLabelOrReason(payload)
+        return BlocklistPayload(target, schedule, dateRange, action, label)
+    }
+
     fun parseDailyQuota(payload: JsonObject): DailyQuotaPayload {
         val target = parseRuleTarget(payload)
+        val rawMode = payload.stringOrNullStrict("quota_mode") ?: ""
+        val quotaMode = QuotaMode.fromWire(rawMode)
+            ?: throw RuleValidationException("invalid quota_mode '$rawMode'")
+        val days = parseOptionalDaysOfWeek(payload)
+        val dateRange = parseEffectiveDateRange(payload)
         val wd = payload.longOrNullStrict("weekday_limit_sec")
         val we = payload.longOrNullStrict("weekend_limit_sec")
 
         val weekdayLimit: Long
         val weekendLimit: Long
         if (wd == null && we == null) {
-            // Matches Go rules.go:414-435: only inspect daily_limit_sec/limit_sec when both weekday & weekend are absent/null.
             val fallback = payload.longOrNullStrict("daily_limit_sec")
                 ?: payload.longOrNullStrict("limit_sec")
                 ?: throw RuleValidationException("daily_quota requires weekday_limit_sec/weekend_limit_sec or daily_limit_sec/limit_sec")
@@ -458,11 +653,14 @@ object PolicyEvaluator {
         } else {
             RuleAction.fromWire(rawAction) ?: throw RuleValidationException("invalid action '$rawAction'")
         }
-        return DailyQuotaPayload(target, weekdayLimit, weekendLimit, warns, action)
+        val label = parseOptionalLabelOrReason(payload)
+        return DailyQuotaPayload(target, quotaMode, days, dateRange, weekdayLimit, weekendLimit, warns, action, label)
     }
 
     fun parseSessionLimit(payload: JsonObject): SessionLimitPayload {
         val target = parseRuleTarget(payload)
+        val days = parseOptionalDaysOfWeek(payload)
+        val dateRange = parseEffectiveDateRange(payload)
         val maxContinuous = payload.longOrNullStrict("max_continuous_sec")
             ?: throw RuleValidationException("session_limit requires max_continuous_sec")
         if (maxContinuous !in 1L..MAX_DAY_SEC) {
@@ -479,103 +677,8 @@ object PolicyEvaluator {
         } else {
             RuleAction.fromWire(rawAction) ?: throw RuleValidationException("invalid action '$rawAction'")
         }
-        return SessionLimitPayload(target, maxContinuous, cooldown, warns, action)
-    }
-
-    fun parseScheduleBlock(payload: JsonObject): ScheduleBlockPayload {
-        val target = parseRuleTarget(payload)
-        val daysEl = payload["days_of_week"]
-            ?: throw RuleValidationException("schedule_block requires days_of_week")
-        val daysArr = daysEl as? JsonArray
-            ?: throw RuleValidationException("days_of_week must be an array")
-        if (daysArr.isEmpty()) {
-            throw RuleValidationException("days_of_week must not be empty")
-        }
-        val daysSet = LinkedHashSet<Int>()
-        for (item in daysArr) {
-            val prim = item as? JsonPrimitive
-                ?: throw RuleValidationException("days_of_week elements must be integers")
-            if (prim.isString || prim.content == "true" || prim.content == "false" ||
-                prim.content.contains('.') || prim.content.contains('e', true)
-            ) {
-                throw RuleValidationException("days_of_week elements must be integers")
-            }
-            val d = prim.content.toIntOrNull()
-                ?: throw RuleValidationException("days_of_week elements must be integers")
-            if (d !in 1..7) {
-                throw RuleValidationException("days_of_week value $d out of range 1..7")
-            }
-            daysSet.add(d)
-        }
-        val startStr = payload.stringOrNullStrict("start_local_time")?.trim()
-            ?: throw RuleValidationException("schedule_block requires start_local_time")
-        val endStr = payload.stringOrNullStrict("end_local_time")?.trim()
-            ?: throw RuleValidationException("schedule_block requires end_local_time")
-        val startMin = parseHHMM(startStr, allow24 = false)
-        val endMin = parseHHMM(endStr, allow24 = true)
-        if (startMin == endMin) {
-            throw RuleValidationException("start_local_time and end_local_time must differ")
-        }
-        val rawAction = payload.stringOrNullStrict("action")?.trim().orEmpty()
-        val action = if (rawAction.isEmpty()) {
-            RuleAction.HARD_BLOCK
-        } else {
-            RuleAction.fromWire(rawAction) ?: throw RuleValidationException("invalid action '$rawAction'")
-        }
-        if (action == RuleAction.WARN) {
-            throw RuleValidationException("schedule_block does not allow 'warn' action")
-        }
-        val label = payload.stringOrNullStrict("label")?.trim().orEmpty()
-        if (label.codePointCount(0, label.length) > 120) {
-            throw RuleValidationException("schedule_block label exceeds 120 characters")
-        }
-        return ScheduleBlockPayload(
-            target = target,
-            daysOfWeek = daysSet.sorted(),
-            startLocalTime = startStr,
-            endLocalTime = endStr,
-            startMin = startMin,
-            endMin = endMin,
-            action = action,
-            label = label,
-        )
-    }
-
-    fun parseAppBlock(payload: JsonObject): AppBlockPayload {
-        val target = parseRuleTarget(payload)
-        if (target.type == TargetType.GLOBAL) {
-            throw RuleValidationException("app_block does not allow global target")
-        }
-        val rawAction = payload.stringOrNullStrict("action")?.trim().orEmpty()
-        val action = if (rawAction.isEmpty()) {
-            RuleAction.HARD_BLOCK
-        } else {
-            RuleAction.fromWire(rawAction) ?: throw RuleValidationException("invalid action '$rawAction'")
-        }
-        if (action == RuleAction.WARN) {
-            throw RuleValidationException("app_block does not allow 'warn' action")
-        }
-        val reason = payload.stringOrNullStrict("reason")?.trim().orEmpty()
-        if (reason.codePointCount(0, reason.length) > 256) {
-            throw RuleValidationException("app_block reason exceeds 256 characters")
-        }
-        return AppBlockPayload(target, action, reason)
-    }
-
-    fun parseWhitelist(payload: JsonObject): WhitelistPayload {
-        val target = parseRuleTarget(payload)
-        if (target.type != TargetType.PACKAGE) {
-            throw RuleValidationException("whitelist only supports package target")
-        }
-        val alwaysAllowed = payload.boolOrNullStrict("always_allowed") ?: true
-        if (!alwaysAllowed) {
-            throw RuleValidationException("whitelist always_allowed cannot be false")
-        }
-        val reason = payload.stringOrNullStrict("reason")?.trim().orEmpty()
-        if (reason.codePointCount(0, reason.length) > 256) {
-            throw RuleValidationException("whitelist reason exceeds 256 characters")
-        }
-        return WhitelistPayload(target, true, reason)
+        val label = parseOptionalLabelOrReason(payload)
+        return SessionLimitPayload(target, days, dateRange, maxContinuous, cooldown, warns, action, label)
     }
 
     fun validateRule(rule: PolicyRule) {
@@ -584,52 +687,41 @@ object PolicyEvaluator {
             throw RuleValidationException("unsupported schema_version ${rule.schemaVersion}")
         }
         when (rule.ruleType) {
+            RuleTypes.ALLOWLIST -> parseAllowlist(rule.payload)
+            RuleTypes.BLOCKLIST -> parseBlocklist(rule.payload)
             RuleTypes.DAILY_QUOTA -> parseDailyQuota(rule.payload)
             RuleTypes.SESSION_LIMIT -> parseSessionLimit(rule.payload)
-            RuleTypes.SCHEDULE_BLOCK -> parseScheduleBlock(rule.payload)
-            RuleTypes.APP_BLOCK -> parseAppBlock(rule.payload)
-            RuleTypes.WHITELIST -> parseWhitelist(rule.payload)
             else -> throw RuleValidationException("unsupported app_usage rule_type '${rule.ruleType}'")
         }
     }
 
     /**
-     * Pure in-memory conflict check mirroring server 409 CONFLICT on same-package
-     * enabled `app_block` + `whitelist`.
+     * Allowlist and blocklist intentionally coexist and resolve deterministically by priority.
      */
-    fun checkRuleConflict(candidate: PolicyRule, existingRules: List<PolicyRule>) {
-        if (!candidate.enabled || candidate.moduleId != MODULE_ID_APP_USAGE) return
-        val oppositeType = when (candidate.ruleType) {
-            RuleTypes.APP_BLOCK -> RuleTypes.WHITELIST
-            RuleTypes.WHITELIST -> RuleTypes.APP_BLOCK
-            else -> return
-        }
-        val candidateTarget = try {
-            parseRuleTarget(candidate.payload)
-        } catch (_: Exception) {
-            return
-        }
-        if (candidateTarget.type != TargetType.PACKAGE) return
-
-        val candidateId = candidate.canonicalId
-        for (existing in existingRules) {
-            if (!existing.enabled || existing.moduleId != MODULE_ID_APP_USAGE) continue
-            if (existing.ruleType != oppositeType) continue
-            if (candidateId.isNotEmpty() && existing.canonicalId == candidateId) continue
-            val existingTarget = try {
-                parseRuleTarget(existing.payload)
-            } catch (_: Exception) {
-                continue
-            }
-            if (existingTarget.type == TargetType.PACKAGE && existingTarget.value == candidateTarget.value) {
-                throw RuleConflictException(
-                    "conflicting enabled ${candidate.ruleType} and $oppositeType rules for package '${candidateTarget.value}'"
-                )
-            }
-        }
+    fun checkRuleConflict(@Suppress("UNUSED_PARAMETER") candidate: PolicyRule, @Suppress("UNUSED_PARAMETER") existingRules: List<PolicyRule>) {
+        // No cross-rule conflict; priority determines winner.
     }
 
-    // --- 9-Tier Precedence Evaluation ---
+    // --- 7-Tier Precedence Evaluation ---
+
+    private data class AccessCandidate(
+        val isBlock: Boolean,
+        val bypassQuotas: Boolean,
+        val decision: Decision,
+        val priority: Int,
+        val targetType: TargetType,
+        val ruleId: String,
+        val ruleType: String,
+        val reason: String,
+        val endSec: Long,
+    )
+
+    private data class InactiveAccessWindow(
+        val isBlock: Boolean,
+        val bypassQuotas: Boolean,
+        val priority: Int,
+        val nextStartSec: Long,
+    )
 
     private data class Candidate(
         val result: EvalResult,
@@ -645,6 +737,12 @@ object PolicyEvaluator {
         val thresholds: List<Long>,
     )
 
+    private data class ScheduleEvalOutcome(
+        val active: Boolean,
+        val endSec: Long,
+        val nextStartSec: Long,
+    )
+
     private fun decisionRank(d: Decision): Int = when (d) {
         Decision.HARD_BLOCK -> 3
         Decision.SOFT_BLOCK -> 2
@@ -653,22 +751,46 @@ object PolicyEvaluator {
     }
 
     private fun targetScopeRank(t: TargetType): Int = when (t) {
-        TargetType.PACKAGE -> 4
-        TargetType.APP_GROUP -> 3
-        TargetType.CATEGORY -> 2
+        TargetType.PACKAGE, TargetType.PACKAGES -> 3
+        TargetType.APP_GROUP -> 2
         TargetType.GLOBAL -> 1
+    }
+
+    // Higher priority wins strictly; on equal priority, blocklist wins over allowlist.
+    private fun isBetterAccessCandidate(a: AccessCandidate, b: AccessCandidate): Boolean {
+        if (a.priority != b.priority) return a.priority > b.priority
+        if (a.isBlock != b.isBlock) return a.isBlock
+        if (a.isBlock) {
+            val drA = decisionRank(a.decision)
+            val drB = decisionRank(b.decision)
+            if (drA != drB) return drA > drB
+        } else if (a.bypassQuotas != b.bypassQuotas) {
+            return a.bypassQuotas
+        }
+        val srA = targetScopeRank(a.targetType)
+        val srB = targetScopeRank(b.targetType)
+        if (srA != srB) return srA > srB
+        return a.ruleId < b.ruleId
+    }
+
+    private fun pickBestAccessCandidate(candidates: List<AccessCandidate>): AccessCandidate {
+        var best = candidates.first()
+        for (i in 1 until candidates.size) {
+            if (isBetterAccessCandidate(candidates[i], best)) {
+                best = candidates[i]
+            }
+        }
+        return best
     }
 
     private fun isBetterCandidate(a: Candidate, b: Candidate): Boolean {
         val drA = decisionRank(a.result.decision)
         val drB = decisionRank(b.result.decision)
         if (drA != drB) return drA > drB
-
+        if (a.priority != b.priority) return a.priority > b.priority
         val srA = targetScopeRank(a.targetType)
         val srB = targetScopeRank(b.targetType)
         if (srA != srB) return srA > srB
-
-        if (a.priority != b.priority) return a.priority < b.priority
         return a.ruleId < b.ruleId
     }
 
@@ -690,8 +812,6 @@ object PolicyEvaluator {
         val rawGroupsEl = modCfg["app_groups"] ?: return emptyMap()
         if (rawGroupsEl is JsonNull) return emptyMap()
         val rawGroups = rawGroupsEl as? JsonObject ?: return emptyMap()
-        // Matches Go evaluator.go:677-689 strict all-or-nothing unmarshaling:
-        // if ANY entry in app_groups is not a JSON array of strings (or null), fail closed to emptyMap().
         val out = mutableMapOf<String, List<String>>()
         for ((k, v) in rawGroups) {
             if (v is JsonNull) {
@@ -711,16 +831,15 @@ object PolicyEvaluator {
         return out
     }
 
-    private fun matchesTarget(
+    fun matchesTarget(
         target: RuleTarget,
         pkg: String,
-        cat: String,
-        inputGroups: Map<String, List<String>>,
-        extGroups: Map<String, List<String>>,
+        inputGroups: Map<String, List<String>> = emptyMap(),
+        extGroups: Map<String, List<String>> = emptyMap(),
     ): Boolean = when (target.type) {
         TargetType.GLOBAL -> true
         TargetType.PACKAGE -> pkg.isNotEmpty() && target.value == pkg
-        TargetType.CATEGORY -> cat.isNotEmpty() && target.value == cat
+        TargetType.PACKAGES -> pkg.isNotEmpty() && target.packages.contains(pkg)
         TargetType.APP_GROUP -> {
             if (pkg.isEmpty()) {
                 false
@@ -743,7 +862,6 @@ object PolicyEvaluator {
     private fun grantMatches(
         grant: TemporaryGrant,
         pkg: String,
-        cat: String,
         inputGroups: Map<String, List<String>>,
         extGroups: Map<String, List<String>>,
     ): Boolean {
@@ -751,6 +869,7 @@ object PolicyEvaluator {
         if (payload == null || payload is JsonNull) return true
         val obj = payload as? JsonObject ?: return false
         if (obj.isEmpty()) return true
+        if (obj["category"].let { it != null && it !is JsonNull }) return false
 
         val hasTarget = obj["target"].let { it != null && it !is JsonNull }
         val hasTargetType = obj["target_type"].let { it != null && it !is JsonNull }
@@ -758,63 +877,270 @@ object PolicyEvaluator {
             val target = try {
                 parseRuleTarget(obj)
             } catch (_: Exception) {
-                return false // Strict fail-closed: malformed target NEVER acts as wildcard!
+                return false
             }
-            return matchesTarget(target, pkg, cat, inputGroups, extGroups)
+            return matchesTarget(target, pkg, inputGroups, extGroups)
+        }
+        val hasTargetVal = obj["target_value"].let { it != null && it !is JsonNull }
+        val hasTargetId = obj["target_id"].let { it != null && it !is JsonNull }
+        if (hasTargetVal || hasTargetId) {
+            return false
         }
 
-        // Strict fail-closed parity with Go evaluator.go:757-764:
-        // Any present non-null non-string shorthand target field MUST fail closed (never wildcard ALLOW).
         val (pkgOk, rawPkg) = obj.optionalStringStrictOrFail("package_id")
         if (!pkgOk) return false
         val (grpOk, rawGroup) = obj.optionalStringStrictOrFail("app_group_id")
         if (!grpOk) return false
-        val (catOk, rawCat) = obj.optionalStringStrictOrFail("category")
-        if (!catOk) return false
+        val hasPackagesKey = obj["packages"].let { it != null && it !is JsonNull }
+        val rawPkgs = try {
+            parsePackageList(obj["packages"], "packages")
+        } catch (_: Exception) {
+            return false
+        }
 
         val shPkg = rawPkg.trim()
         val shGroup = rawGroup.trim()
-        val shCat = normalizeCategory(rawCat)
 
-        if (shPkg.isEmpty() && shGroup.isEmpty() && shCat.isEmpty()) return true
+        if (shPkg.isEmpty() && shGroup.isEmpty() && !hasPackagesKey) return true
         if (shPkg == "*") return true
         if (shPkg.isNotEmpty()) return shPkg == pkg
         if (shGroup.isNotEmpty()) {
-            return matchesTarget(RuleTarget(TargetType.APP_GROUP, shGroup), pkg, cat, inputGroups, extGroups)
+            return matchesTarget(RuleTarget(TargetType.APP_GROUP, shGroup, rawPkgs), pkg, inputGroups, extGroups)
         }
-        if (shCat.isNotEmpty()) {
-            return cat.isNotEmpty() && shCat == cat
+        if (hasPackagesKey) {
+            return rawPkgs.isNotEmpty() && pkg in rawPkgs
         }
         return false
     }
 
-    private fun resolveUsedTodaySec(target: RuleTarget, cat: String, input: EvalInput): Long = when (target.type) {
-        TargetType.PACKAGE -> input.packageUsedTodaySec
-        TargetType.CATEGORY -> maxOf(
-            input.categoryUsedTodaySec[target.value] ?: 0L,
-            if (cat == target.value) input.packageUsedTodaySec else 0L,
-        )
-        TargetType.APP_GROUP -> maxOf(
-            input.groupUsedTodaySec[target.value] ?: 0L,
-            input.packageUsedTodaySec,
-        )
-        TargetType.GLOBAL -> maxOf(input.globalUsedTodaySec, input.packageUsedTodaySec)
+    private fun resolveUsedTodaySec(
+        target: RuleTarget,
+        quotaMode: QuotaMode,
+        pkg: String,
+        input: EvalInput,
+        extGroups: Map<String, List<String>>,
+    ): Long {
+        val pkgUsed = maxOf(input.packageUsedTodaySec, input.packageUsedTodayMap[pkg] ?: 0L)
+        val hasMs = input.packageUsedTodayMsMap.isNotEmpty()
+        val pkgUsedMs = if (hasMs) {
+            maxOf(pkgUsed * 1000L, input.packageUsedTodayMsMap[pkg] ?: 0L)
+        } else {
+            pkgUsed * 1000L
+        }
+        fun memberMs(p: String): Long {
+            val base = (input.packageUsedTodayMap[p] ?: 0L) * 1000L
+            return if (hasMs) maxOf(base, input.packageUsedTodayMsMap[p] ?: 0L) else base
+        }
+
+        if (quotaMode == QuotaMode.PER_APP || target.type == TargetType.PACKAGE) {
+            return if (hasMs) maxOf(pkgUsed, pkgUsedMs / 1000L) else pkgUsed
+        }
+
+        return when (target.type) {
+            TargetType.PACKAGES -> {
+                val members = LinkedHashSet<String>(target.packages)
+                if (pkg.isNotEmpty()) members.add(pkg)
+                if (hasMs) {
+                    var sumMs = 0L
+                    for (p in members) {
+                        sumMs += if (p == pkg) pkgUsedMs else memberMs(p)
+                    }
+                    sumMs / 1000L
+                } else {
+                    var sum = 0L
+                    for (p in members) {
+                        sum += if (p == pkg) pkgUsed else (input.packageUsedTodayMap[p] ?: 0L)
+                    }
+                    sum
+                }
+            }
+            TargetType.APP_GROUP -> {
+                val members = LinkedHashSet<String>()
+                input.appGroups[target.value]?.let { members.addAll(it) }
+                members.addAll(target.packages)
+                extGroups[target.value]?.let { members.addAll(it) }
+                if (pkg.isNotEmpty()) members.add(pkg)
+                val sum = if (hasMs) {
+                    var sumMs = 0L
+                    for (p in members) {
+                        sumMs += if (p == pkg) pkgUsedMs else memberMs(p)
+                    }
+                    sumMs / 1000L
+                } else {
+                    var s = 0L
+                    for (p in members) {
+                        s += if (p == pkg) pkgUsed else (input.packageUsedTodayMap[p] ?: 0L)
+                    }
+                    s
+                }
+                maxOf(input.groupUsedTodaySec[target.value] ?: 0L, sum, pkgUsed)
+            }
+            TargetType.GLOBAL -> {
+                val sum = if (hasMs) {
+                    val members = LinkedHashSet<String>()
+                    members.addAll(input.packageUsedTodayMsMap.keys)
+                    members.addAll(input.packageUsedTodayMap.keys)
+                    if (pkg.isNotEmpty()) members.add(pkg)
+                    var sumMs = 0L
+                    for (p in members) {
+                        sumMs += if (p == pkg) pkgUsedMs else memberMs(p)
+                    }
+                    sumMs / 1000L
+                } else {
+                    var s = 0L
+                    var seenPkg = false
+                    for ((p, sec) in input.packageUsedTodayMap) {
+                        if (p == pkg) {
+                            s += pkgUsed
+                            seenPkg = true
+                        } else {
+                            s += sec
+                        }
+                    }
+                    if (!seenPkg && pkg.isNotEmpty()) s += pkgUsed
+                    s
+                }
+                maxOf(input.globalUsedTodaySec, sum, pkgUsed)
+            }
+            TargetType.PACKAGE -> pkgUsed
+        }
     }
 
-    private fun secondsUntilNextScheduleStart(
-        todayISO: Int,
+    private fun isDateAndWeekdayActive(dr: EffectiveDateRange, days: List<Int>, dateStr: String, isoDay: Int): Boolean =
+        dr.containsDate(dateStr) && isoDay in days
+
+    private fun secondsUntilAllDayInactive(
+        dr: EffectiveDateRange,
+        days: List<Int>,
+        today: LocalDate,
         secOfDay: Long,
-        daysOfWeek: List<Int>,
-        startMin: Int,
     ): Long {
-        val daySet = daysOfWeek.toSet()
-        for (offset in 0..7) {
-            val dayISO = ((todayISO - 1 + offset) % 7) + 1
-            if (dayISO !in daySet) continue
-            val delta = offset * 86_400L + startMin * 60L - secOfDay
-            if (delta > 0L) return delta
+        for (offset in 1..7) {
+            val cand = today.plusDays(offset.toLong())
+            if (!isDateAndWeekdayActive(dr, days, cand.format(DATE_FMT), cand.dayOfWeek.value)) {
+                return maxOf(1L, offset * 86_400L - secOfDay)
+            }
+        }
+        val endStr = dr.effectiveTo
+        if (!endStr.isNullOrEmpty()) {
+            val afterEnd = runCatching { LocalDate.parse(endStr, DATE_FMT).plusDays(1) }.getOrNull()
+            if (afterEnd != null) {
+                val daysDiff = ChronoUnit.DAYS.between(today, afterEnd)
+                if (daysDiff > 0L) {
+                    val rem = daysDiff * 86_400L - secOfDay
+                    if (rem > 0L) return rem
+                }
+            }
         }
         return 0L
+    }
+
+    private fun secondsUntilNextDayActive(
+        dr: EffectiveDateRange,
+        days: List<Int>,
+        today: LocalDate,
+        todayStr: String,
+        secOfDay: Long,
+    ): Long {
+        if (!dr.effectiveTo.isNullOrEmpty() && todayStr >= dr.effectiveTo) return 0L
+        var searchStart = today.plusDays(1)
+        if (!dr.effectiveFrom.isNullOrEmpty()) {
+            val fromDate = runCatching { LocalDate.parse(dr.effectiveFrom, DATE_FMT) }.getOrNull()
+            if (fromDate != null && fromDate.isAfter(searchStart)) {
+                searchStart = fromDate
+            }
+        }
+        for (offset in 0..6) {
+            val cand = searchStart.plusDays(offset.toLong())
+            val candStr = cand.format(DATE_FMT)
+            if (!dr.effectiveTo.isNullOrEmpty() && candStr > dr.effectiveTo) return 0L
+            if (isDateAndWeekdayActive(dr, days, candStr, cand.dayOfWeek.value)) {
+                val daysDiff = ChronoUnit.DAYS.between(today, cand)
+                val delta = daysDiff * 86_400L - secOfDay
+                if (delta > 0L) return delta
+            }
+        }
+        return 0L
+    }
+
+    private fun secondsUntilNextTimedStart(
+        dr: EffectiveDateRange,
+        days: List<Int>,
+        startMin: Int,
+        today: LocalDate,
+        todayStr: String,
+        todayISO: Int,
+        secOfDay: Long,
+    ): Long {
+        val startSec = startMin * 60L
+        if (!dr.effectiveTo.isNullOrEmpty() && todayStr > dr.effectiveTo) return 0L
+        if (startSec > secOfDay && isDateAndWeekdayActive(dr, days, todayStr, todayISO)) {
+            return startSec - secOfDay
+        }
+        var searchStart = today.plusDays(1)
+        if (!dr.effectiveFrom.isNullOrEmpty()) {
+            val fromDate = runCatching { LocalDate.parse(dr.effectiveFrom, DATE_FMT) }.getOrNull()
+            if (fromDate != null && fromDate.isAfter(searchStart)) {
+                searchStart = fromDate
+            }
+        }
+        for (offset in 0..6) {
+            val cand = searchStart.plusDays(offset.toLong())
+            val candStr = cand.format(DATE_FMT)
+            if (!dr.effectiveTo.isNullOrEmpty() && candStr > dr.effectiveTo) return 0L
+            if (isDateAndWeekdayActive(dr, days, candStr, cand.dayOfWeek.value)) {
+                val daysDiff = ChronoUnit.DAYS.between(today, cand)
+                val delta = daysDiff * 86_400L + startSec - secOfDay
+                if (delta > 0L) return delta
+            }
+        }
+        return 0L
+    }
+
+    private fun evaluateScheduleWindow(
+        sched: TimeWindow,
+        dr: EffectiveDateRange,
+        today: LocalDate,
+        todayStr: String,
+        prevDateStr: String,
+        todayISO: Int,
+        prevISO: Int,
+        nowMin: Int,
+        secOfDay: Long,
+    ): ScheduleEvalOutcome {
+        if (!sched.hasTimeWindow) {
+            return if (isDateAndWeekdayActive(dr, sched.daysOfWeek, todayStr, todayISO)) {
+                ScheduleEvalOutcome(true, secondsUntilAllDayInactive(dr, sched.daysOfWeek, today, secOfDay), 0L)
+            } else {
+                ScheduleEvalOutcome(false, 0L, secondsUntilNextDayActive(dr, sched.daysOfWeek, today, todayStr, secOfDay))
+            }
+        }
+
+        if (sched.startMin < sched.endMin) {
+            if (isDateAndWeekdayActive(dr, sched.daysOfWeek, todayStr, todayISO) &&
+                nowMin >= sched.startMin && nowMin < sched.endMin
+            ) {
+                return ScheduleEvalOutcome(true, maxOf(1L, sched.endMin * 60L - secOfDay), 0L)
+            }
+            return ScheduleEvalOutcome(
+                false,
+                0L,
+                secondsUntilNextTimedStart(dr, sched.daysOfWeek, sched.startMin, today, todayStr, todayISO, secOfDay),
+            )
+        }
+
+        // Overnight wrap
+        if (nowMin >= sched.startMin && isDateAndWeekdayActive(dr, sched.daysOfWeek, todayStr, todayISO)) {
+            return ScheduleEvalOutcome(true, maxOf(1L, (86_400L - secOfDay) + sched.endMin * 60L), 0L)
+        }
+        if (nowMin < sched.endMin && isDateAndWeekdayActive(dr, sched.daysOfWeek, prevDateStr, prevISO)) {
+            return ScheduleEvalOutcome(true, maxOf(1L, sched.endMin * 60L - secOfDay), 0L)
+        }
+        return ScheduleEvalOutcome(
+            false,
+            0L,
+            secondsUntilNextTimedStart(dr, sched.daysOfWeek, sched.startMin, today, todayStr, todayISO, secOfDay),
+        )
     }
 
     fun evaluate(bundle: PolicyBundle, input: EvalInput): EvalResult {
@@ -822,7 +1148,6 @@ object PolicyEvaluator {
         val zone = ZoneOffset.ofTotalSeconds(input.timezoneOffsetMin * 60)
         val localNow = Instant.ofEpochMilli(adjustedUtcMs).atOffset(zone)
         val pkg = input.packageId.trim()
-        val cat = normalizeCategory(input.category)
 
         // Tier 1: System Mandatory Whitelist
         if (pkg.isNotEmpty() && (pkg in DEFAULT_SYSTEM_MANDATORY_WHITELIST || pkg in input.extraSystemWhitelist)) {
@@ -836,11 +1161,17 @@ object PolicyEvaluator {
         }
 
         val extGroups = extractExtensionAppGroups(bundle)
+        val today = localNow.toLocalDate()
+        val todayStr = today.format(DATE_FMT)
+        val prevDateStr = today.minusDays(1).format(DATE_FMT)
+        val todayISO = localNow.dayOfWeek.value
+        val prevISO = ((todayISO + 5) % 7) + 1
+        val nowMin = localNow.hour * 60 + localNow.minute
+        val secOfDay = localNow.hour * 3600L + localNow.minute * 60L + localNow.second
+        val secUntilMidnight = maxOf(1L, 86_400L - secOfDay)
 
-        // Pre-parse enabled app_usage rules
-        var whitelistWinner: Pair<PolicyRule, WhitelistPayload>? = null
-        val appBlockCandidates = mutableListOf<Candidate>()
-        val scheduleRules = mutableListOf<Pair<PolicyRule, ScheduleBlockPayload>>()
+        val activeAccess = mutableListOf<AccessCandidate>()
+        val inactiveAccess = mutableListOf<InactiveAccessWindow>()
         val dailyQuotaRules = mutableListOf<Pair<PolicyRule, DailyQuotaPayload>>()
         val sessionLimitRules = mutableListOf<Pair<PolicyRule, SessionLimitPayload>>()
 
@@ -848,54 +1179,67 @@ object PolicyEvaluator {
             if (rule.moduleId != MODULE_ID_APP_USAGE || !rule.enabled) continue
             try {
                 when (rule.ruleType) {
-                    RuleTypes.WHITELIST -> {
-                        val parsed = parseWhitelist(rule.payload)
-                        if (matchesTarget(parsed.target, pkg, cat, input.appGroups, extGroups)) {
-                            val current = whitelistWinner
-                            if (current == null ||
-                                rule.priority < current.first.priority ||
-                                (rule.priority == current.first.priority && rule.canonicalId < current.first.canonicalId)
-                            ) {
-                                whitelistWinner = rule to parsed
+                    RuleTypes.ALLOWLIST -> {
+                        val parsed = parseAllowlist(rule.payload)
+                        if (matchesTarget(parsed.target, pkg, input.appGroups, extGroups)) {
+                            val outcome = evaluateScheduleWindow(
+                                parsed.schedule, parsed.dateRange,
+                                today, todayStr, prevDateStr, todayISO, prevISO, nowMin, secOfDay,
+                            )
+                            if (outcome.active) {
+                                activeAccess.add(
+                                    AccessCandidate(
+                                        isBlock = false,
+                                        bypassQuotas = parsed.bypassQuotas,
+                                        decision = Decision.ALLOW,
+                                        priority = rule.priority,
+                                        targetType = parsed.target.type,
+                                        ruleId = rule.canonicalId,
+                                        ruleType = RuleTypes.ALLOWLIST,
+                                        reason = parsed.label.ifBlank { "allowlisted" },
+                                        endSec = outcome.endSec,
+                                    ),
+                                )
+                            } else if (outcome.nextStartSec > 0L) {
+                                inactiveAccess.add(InactiveAccessWindow(false, parsed.bypassQuotas, rule.priority, outcome.nextStartSec))
                             }
                         }
                     }
-                    RuleTypes.APP_BLOCK -> {
-                        val parsed = parseAppBlock(rule.payload)
-                        if (matchesTarget(parsed.target, pkg, cat, input.appGroups, extGroups)) {
-                            appBlockCandidates.add(
-                                Candidate(
-                                    result = EvalResult(
-                                        decision = parsed.action.toDecision(),
-                                        tier = 4,
-                                        ruleId = rule.canonicalId,
-                                        ruleType = RuleTypes.APP_BLOCK,
-                                        reason = parsed.reason.ifBlank { "app_blocked" },
-                                        remainingSec = 0L,
-                                        nextDeadlineSec = 0L,
-                                    ),
-                                    targetType = parsed.target.type,
-                                    priority = rule.priority,
-                                    ruleId = rule.canonicalId,
-                                )
+                    RuleTypes.BLOCKLIST -> {
+                        val parsed = parseBlocklist(rule.payload)
+                        if (matchesTarget(parsed.target, pkg, input.appGroups, extGroups)) {
+                            val outcome = evaluateScheduleWindow(
+                                parsed.schedule, parsed.dateRange,
+                                today, todayStr, prevDateStr, todayISO, prevISO, nowMin, secOfDay,
                             )
-                        }
-                    }
-                    RuleTypes.SCHEDULE_BLOCK -> {
-                        val parsed = parseScheduleBlock(rule.payload)
-                        if (matchesTarget(parsed.target, pkg, cat, input.appGroups, extGroups)) {
-                            scheduleRules.add(rule to parsed)
+                            if (outcome.active) {
+                                activeAccess.add(
+                                    AccessCandidate(
+                                        isBlock = true,
+                                        bypassQuotas = false,
+                                        decision = parsed.action.toDecision(),
+                                        priority = rule.priority,
+                                        targetType = parsed.target.type,
+                                        ruleId = rule.canonicalId,
+                                        ruleType = RuleTypes.BLOCKLIST,
+                                        reason = parsed.label.ifBlank { "blocklisted" },
+                                        endSec = outcome.endSec,
+                                    ),
+                                )
+                            } else if (outcome.nextStartSec > 0L) {
+                                inactiveAccess.add(InactiveAccessWindow(true, false, rule.priority, outcome.nextStartSec))
+                            }
                         }
                     }
                     RuleTypes.DAILY_QUOTA -> {
                         val parsed = parseDailyQuota(rule.payload)
-                        if (matchesTarget(parsed.target, pkg, cat, input.appGroups, extGroups)) {
+                        if (matchesTarget(parsed.target, pkg, input.appGroups, extGroups)) {
                             dailyQuotaRules.add(rule to parsed)
                         }
                     }
                     RuleTypes.SESSION_LIMIT -> {
                         val parsed = parseSessionLimit(rule.payload)
-                        if (matchesTarget(parsed.target, pkg, cat, input.appGroups, extGroups)) {
+                        if (matchesTarget(parsed.target, pkg, input.appGroups, extGroups)) {
                             sessionLimitRules.add(rule to parsed)
                         }
                     }
@@ -905,7 +1249,8 @@ object PolicyEvaluator {
             }
         }
 
-        val hasAppBlock = appBlockCandidates.isNotEmpty()
+        val accessWinner = if (activeAccess.isNotEmpty()) pickBestAccessCandidate(activeAccess) else null
+        val hasWinningHardBlock = accessWinner != null && accessWinner.isBlock && accessWinner.decision == Decision.HARD_BLOCK
 
         // Tier 2: Active TemporaryGrant
         var bestOverrideGrant: Pair<TemporaryGrant, Long>? = null
@@ -914,7 +1259,7 @@ object PolicyEvaluator {
             if (grant.moduleId != MODULE_ID_APP_USAGE) continue
             val expMs = parseInstantUtcMs(grant.expiresAt) ?: continue
             if (expMs <= adjustedUtcMs) continue
-            if (!grantMatches(grant, pkg, cat, input.appGroups, extGroups)) continue
+            if (!grantMatches(grant, pkg, input.appGroups, extGroups)) continue
 
             if (grant.overrideHardBlock) {
                 if (bestOverrideGrant == null || expMs > bestOverrideGrant.second) {
@@ -937,7 +1282,7 @@ object PolicyEvaluator {
                 nextDeadlineSec = rem,
             )
         }
-        if (bestAnyGrant != null && (!hasAppBlock || whitelistWinner != null)) {
+        if (bestAnyGrant != null && !hasWinningHardBlock) {
             val rem = ceilSeconds(bestAnyGrant.second - adjustedUtcMs)
             return EvalResult(
                 decision = Decision.ALLOW,
@@ -947,24 +1292,6 @@ object PolicyEvaluator {
                 remainingSec = rem,
                 nextDeadlineSec = rem,
             )
-        }
-
-        // Tier 3: Explicit Package Whitelist
-        if (whitelistWinner != null) {
-            return EvalResult(
-                decision = Decision.ALLOW,
-                tier = 3,
-                ruleId = whitelistWinner.first.canonicalId,
-                ruleType = RuleTypes.WHITELIST,
-                reason = "package_whitelisted",
-                remainingSec = -1L,
-                nextDeadlineSec = 0L,
-            )
-        }
-
-        // Tier 4: app_block
-        if (hasAppBlock) {
-            return pickBestCandidate(appBlockCandidates).result
         }
 
         var hasRemaining = false
@@ -985,75 +1312,75 @@ object PolicyEvaluator {
             }
         }
 
-        // Tier 5: Active schedule_block (incl. overnight wrap)
-        val nowMin = localNow.hour * 60 + localNow.minute
-        val secOfDay = localNow.hour * 3600L + localNow.minute * 60L + localNow.second
-        val todayISO = localNow.dayOfWeek.value // 1=Mon..7=Sun
-        val prevISO = ((todayISO + 5) % 7) + 1
-
-        val activeSchedules = mutableListOf<Candidate>()
-        for ((rule, sched) in scheduleRules) {
-            var active = false
-            var endSec = 0L
-            if (sched.startMin < sched.endMin) {
-                if (todayISO in sched.daysOfWeek && nowMin >= sched.startMin && nowMin < sched.endMin) {
-                    active = true
-                    endSec = maxOf(1L, sched.endMin * 60L - secOfDay)
+        // Tier 3: Winning Allowlist / Blocklist (higher priority wins; tie -> blocklist wins)
+        if (accessWinner != null) {
+            if (accessWinner.isBlock) {
+                var blockDeadline = accessWinner.endSec
+                for (inact in inactiveAccess) {
+                    if (!inact.isBlock && inact.priority > accessWinner.priority) {
+                        if (blockDeadline == 0L || inact.nextStartSec < blockDeadline) {
+                            blockDeadline = inact.nextStartSec
+                        }
+                    }
                 }
-            } else {
-                // Overnight wrap e.g. 22:00 - 07:00
-                if (nowMin >= sched.startMin && todayISO in sched.daysOfWeek) {
-                    active = true
-                    endSec = maxOf(1L, (86_400L - secOfDay) + sched.endMin * 60L)
-                } else if (nowMin < sched.endMin && prevISO in sched.daysOfWeek) {
-                    active = true
-                    endSec = maxOf(1L, sched.endMin * 60L - secOfDay)
-                }
-            }
-
-            if (active) {
-                activeSchedules.add(
-                    Candidate(
-                        result = EvalResult(
-                            decision = sched.action.toDecision(),
-                            tier = 5,
-                            ruleId = rule.canonicalId,
-                            ruleType = RuleTypes.SCHEDULE_BLOCK,
-                            reason = sched.label.ifBlank { "schedule_blocked" },
-                            remainingSec = 0L,
-                            nextDeadlineSec = endSec,
-                        ),
-                        targetType = sched.target.type,
-                        priority = rule.priority,
-                        ruleId = rule.canonicalId,
-                    )
+                return EvalResult(
+                    decision = accessWinner.decision,
+                    tier = 3,
+                    ruleId = accessWinner.ruleId,
+                    ruleType = RuleTypes.BLOCKLIST,
+                    reason = accessWinner.reason,
+                    remainingSec = 0L,
+                    nextDeadlineSec = blockDeadline,
                 )
-            } else {
-                foldDeadline(secondsUntilNextScheduleStart(todayISO, secOfDay, sched.daysOfWeek, sched.startMin))
+            }
+
+            var allowDeadline = accessWinner.endSec
+            for (inact in inactiveAccess) {
+                if (inact.isBlock && inact.priority >= accessWinner.priority) {
+                    if (allowDeadline == 0L || inact.nextStartSec < allowDeadline) {
+                        allowDeadline = inact.nextStartSec
+                    }
+                }
+            }
+            if (accessWinner.bypassQuotas) {
+                return EvalResult(
+                    decision = Decision.ALLOW,
+                    tier = 3,
+                    ruleId = accessWinner.ruleId,
+                    ruleType = RuleTypes.ALLOWLIST,
+                    reason = accessWinner.reason,
+                    remainingSec = -1L,
+                    nextDeadlineSec = allowDeadline,
+                )
+            }
+            foldDeadline(allowDeadline)
+        } else {
+            for (inact in inactiveAccess) {
+                if (inact.isBlock) {
+                    foldDeadline(inact.nextStartSec)
+                }
             }
         }
 
-        if (activeSchedules.isNotEmpty()) {
-            return pickBestCandidate(activeSchedules).result
-        }
-
-        // Tier 6: daily_quota
+        // Tier 4: daily_quota (per_app or shared; ANY exhausted quota blocks!)
         val isWeekend = localNow.dayOfWeek == DayOfWeek.SATURDAY || localNow.dayOfWeek == DayOfWeek.SUNDAY
-        val secUntilMidnight = maxOf(1L, 86_400L - secOfDay)
-
-        val tier6Blocks = mutableListOf<Candidate>()
-        val tier6Warns = mutableListOf<Candidate>()
+        val tier4Blocks = mutableListOf<Candidate>()
+        val tier4Warns = mutableListOf<Candidate>()
         val warningSources = mutableListOf<WarningSource>()
 
         for ((rule, quota) in dailyQuotaRules) {
+            if (!isDateAndWeekdayActive(quota.dateRange, quota.daysOfWeek, todayStr, todayISO)) {
+                foldDeadline(secondsUntilNextDayActive(quota.dateRange, quota.daysOfWeek, today, todayStr, secOfDay))
+                continue
+            }
             val limitSec = if (isWeekend) quota.weekendLimitSec else quota.weekdayLimitSec
-            val usedSec = resolveUsedTodaySec(quota.target, cat, input)
+            val usedSec = resolveUsedTodaySec(quota.target, quota.quotaMode, pkg, input, extGroups)
             val remSec = limitSec - usedSec
             if (remSec <= 0L) {
                 val cand = Candidate(
                     result = EvalResult(
                         decision = quota.action.toDecision(),
-                        tier = 6,
+                        tier = 4,
                         ruleId = rule.canonicalId,
                         ruleType = RuleTypes.DAILY_QUOTA,
                         reason = "daily_quota_exhausted",
@@ -1065,9 +1392,9 @@ object PolicyEvaluator {
                     ruleId = rule.canonicalId,
                 )
                 if (cand.result.decision == Decision.WARN) {
-                    tier6Warns.add(cand)
+                    tier4Warns.add(cand)
                 } else {
-                    tier6Blocks.add(cand)
+                    tier4Blocks.add(cand)
                 }
             } else {
                 foldRemaining(remSec)
@@ -1079,21 +1406,38 @@ object PolicyEvaluator {
                 }
                 if (quota.warnThresholdsSec.isNotEmpty()) {
                     warningSources.add(
-                        WarningSource(rule.canonicalId, RuleTypes.DAILY_QUOTA, remSec, quota.warnThresholdsSec)
+                        WarningSource(rule.canonicalId, RuleTypes.DAILY_QUOTA, remSec, quota.warnThresholdsSec),
                     )
                 }
             }
         }
 
-        if (tier6Blocks.isNotEmpty()) {
-            return pickBestCandidate(tier6Blocks).result
+        fun foldUpcomingBypassAllow(baseDeadline: Long): Long {
+            var next = baseDeadline
+            for (inact in inactiveAccess) {
+                if (!inact.isBlock && inact.bypassQuotas && (accessWinner == null || inact.priority > accessWinner.priority)) {
+                    if (next == 0L || inact.nextStartSec < next) {
+                        next = inact.nextStartSec
+                    }
+                }
+            }
+            return next
         }
 
-        // Tier 7: session_limit (+ cooldown)
-        val tier7Blocks = mutableListOf<Candidate>()
-        val tier7Warns = mutableListOf<Candidate>()
+        if (tier4Blocks.isNotEmpty()) {
+            val res = pickBestCandidate(tier4Blocks).result
+            return res.copy(nextDeadlineSec = foldUpcomingBypassAllow(res.nextDeadlineSec))
+        }
+
+        // Tier 5: session_limit (+ cooldown)
+        val tier5Blocks = mutableListOf<Candidate>()
+        val tier5Warns = mutableListOf<Candidate>()
 
         for ((rule, sess) in sessionLimitRules) {
+            if (!isDateAndWeekdayActive(sess.dateRange, sess.daysOfWeek, todayStr, todayISO)) {
+                foldDeadline(secondsUntilNextDayActive(sess.dateRange, sess.daysOfWeek, today, todayStr, secOfDay))
+                continue
+            }
             val rId = rule.canonicalId
             val cooldownUntil = input.cooldownUntilByRuleMs[rId]
             if (cooldownUntil != null && cooldownUntil > adjustedUtcMs) {
@@ -1101,7 +1445,7 @@ object PolicyEvaluator {
                 val cand = Candidate(
                     result = EvalResult(
                         decision = sess.action.toDecision(),
-                        tier = 7,
+                        tier = 5,
                         ruleId = rId,
                         ruleType = RuleTypes.SESSION_LIMIT,
                         reason = "session_cooldown",
@@ -1114,9 +1458,9 @@ object PolicyEvaluator {
                     ruleId = rId,
                 )
                 if (cand.result.decision == Decision.WARN) {
-                    tier7Warns.add(cand)
+                    tier5Warns.add(cand)
                 } else {
-                    tier7Blocks.add(cand)
+                    tier5Blocks.add(cand)
                 }
                 continue
             }
@@ -1126,7 +1470,7 @@ object PolicyEvaluator {
                 val cand = Candidate(
                     result = EvalResult(
                         decision = sess.action.toDecision(),
-                        tier = 7,
+                        tier = 5,
                         ruleId = rId,
                         ruleType = RuleTypes.SESSION_LIMIT,
                         reason = "session_limit_exhausted",
@@ -1139,9 +1483,9 @@ object PolicyEvaluator {
                     ruleId = rId,
                 )
                 if (cand.result.decision == Decision.WARN) {
-                    tier7Warns.add(cand)
+                    tier5Warns.add(cand)
                 } else {
-                    tier7Blocks.add(cand)
+                    tier5Blocks.add(cand)
                 }
             } else {
                 foldRemaining(remSec)
@@ -1153,17 +1497,26 @@ object PolicyEvaluator {
                 }
                 if (sess.warnThresholdsSec.isNotEmpty()) {
                     warningSources.add(
-                        WarningSource(rId, RuleTypes.SESSION_LIMIT, remSec, sess.warnThresholdsSec)
+                        WarningSource(rId, RuleTypes.SESSION_LIMIT, remSec, sess.warnThresholdsSec),
                     )
                 }
             }
         }
 
-        if (tier7Blocks.isNotEmpty()) {
-            return pickBestCandidate(tier7Blocks).result
+        if (tier5Blocks.isNotEmpty()) {
+            val res = pickBestCandidate(tier5Blocks).result
+            var next = res.nextDeadlineSec
+            for (inact in inactiveAccess) {
+                if (!inact.isBlock && inact.bypassQuotas && (accessWinner == null || inact.priority > accessWinner.priority)) {
+                    if (next == 0L || inact.nextStartSec < next) {
+                        next = inact.nextStartSec
+                    }
+                }
+            }
+            return res.copy(nextDeadlineSec = next)
         }
-        if (tier6Warns.isNotEmpty()) {
-            val res = pickBestCandidate(tier6Warns).result
+        if (tier4Warns.isNotEmpty()) {
+            val res = pickBestCandidate(tier4Warns).result
             val dl = if (minNextDeadlineSec > 0L && (res.nextDeadlineSec == 0L || minNextDeadlineSec < res.nextDeadlineSec)) {
                 minNextDeadlineSec
             } else {
@@ -1171,8 +1524,8 @@ object PolicyEvaluator {
             }
             return res.copy(nextDeadlineSec = dl)
         }
-        if (tier7Warns.isNotEmpty()) {
-            val res = pickBestCandidate(tier7Warns).result
+        if (tier5Warns.isNotEmpty()) {
+            val res = pickBestCandidate(tier5Warns).result
             val dl = if (minNextDeadlineSec > 0L && (res.nextDeadlineSec == 0L || minNextDeadlineSec < res.nextDeadlineSec)) {
                 minNextDeadlineSec
             } else {
@@ -1181,7 +1534,7 @@ object PolicyEvaluator {
             return res.copy(nextDeadlineSec = dl)
         }
 
-        // Tier 8: Warning threshold crossed (once per threshold, ZERO backward firing)
+        // Tier 6: Warning threshold crossed (once per threshold, ZERO backward firing)
         var bestWarnFound = false
         var bestWarnThreshold = Long.MAX_VALUE
         var bestWarnRem = Long.MAX_VALUE
@@ -1192,10 +1545,9 @@ object PolicyEvaluator {
         for (ws in warningSources) {
             val sortedThresholds = ws.thresholds.sorted()
             for (w in sortedThresholds) {
-                if (w < ws.remSec) continue // not crossed yet
+                if (w < ws.remSec) continue
                 val key = "${ws.ruleId}:$w"
                 if (key in input.firedWarnings) {
-                    // Tightest crossed threshold already fired; any larger threshold is looser and superseded!
                     break
                 }
                 val isBetter = !bestWarnFound ||
@@ -1218,7 +1570,7 @@ object PolicyEvaluator {
         if (bestWarnFound) {
             return EvalResult(
                 decision = Decision.WARN,
-                tier = 8,
+                tier = 6,
                 ruleId = bestWarnRuleId,
                 ruleType = bestWarnRuleType,
                 reason = "quota_warning",
@@ -1229,10 +1581,10 @@ object PolicyEvaluator {
             )
         }
 
-        // Tier 9: Default ALLOW
+        // Tier 7: Default ALLOW
         return EvalResult(
             decision = Decision.ALLOW,
-            tier = 9,
+            tier = 7,
             reason = "allowed",
             remainingSec = outRem,
             nextDeadlineSec = minNextDeadlineSec,
@@ -1240,43 +1592,66 @@ object PolicyEvaluator {
     }
 
     /**
-     * Computes effective daily quota limit in seconds for UI progress bars, mirroring `repo.go:799-844`.
-     * Returns `null` if Tier 1 or Tier 3 whitelisted or no daily_quota applies.
+     * Computes effective daily quota limit in seconds for UI progress bars, mirroring `repo.go`.
      */
     fun computeEffectiveDailyLimitSec(
         packageId: String,
-        category: String,
-        isWeekend: Boolean,
+        anchorDate: LocalDate = LocalDate.now(),
         bundle: PolicyBundle,
         appGroups: Map<String, List<String>> = emptyMap(),
         extraSystemWhitelist: Set<String> = emptySet(),
     ): Long? {
         val pkg = packageId.trim()
-        val cat = normalizeCategory(category)
         if (pkg.isEmpty() || pkg in DEFAULT_SYSTEM_MANDATORY_WHITELIST || pkg in extraSystemWhitelist) {
             return null
         }
+        val dateStr = anchorDate.format(DATE_FMT)
+        val todayISO = anchorDate.dayOfWeek.value
+        val isWeekend = anchorDate.dayOfWeek == DayOfWeek.SATURDAY || anchorDate.dayOfWeek == DayOfWeek.SUNDAY
         val extGroups = extractExtensionAppGroups(bundle)
+
+        var hasAllDayAllow = false
+        var maxAllowPriority = Int.MIN_VALUE
+        var hasAllDayBlock = false
+        var maxBlockPriority = Int.MIN_VALUE
+
         for (rule in bundle.rules) {
-            if (rule.moduleId != MODULE_ID_APP_USAGE || !rule.enabled || rule.ruleType != RuleTypes.WHITELIST) continue
-            val parsed = try {
-                parseWhitelist(rule.payload)
-            } catch (_: Exception) {
-                continue
-            }
-            if (matchesTarget(parsed.target, pkg, cat, appGroups, extGroups)) {
-                return null
+            if (rule.moduleId != MODULE_ID_APP_USAGE || !rule.enabled) continue
+            when (rule.ruleType) {
+                RuleTypes.ALLOWLIST -> {
+                    val parsed = runCatching { parseAllowlist(rule.payload) }.getOrNull() ?: continue
+                    if (!parsed.bypassQuotas || parsed.schedule.hasTimeWindow) continue
+                    if (!isDateAndWeekdayActive(parsed.dateRange, parsed.schedule.daysOfWeek, dateStr, todayISO)) continue
+                    if (matchesTarget(parsed.target, pkg, appGroups, extGroups)) {
+                        if (!hasAllDayAllow || rule.priority > maxAllowPriority) {
+                            hasAllDayAllow = true
+                            maxAllowPriority = rule.priority
+                        }
+                    }
+                }
+                RuleTypes.BLOCKLIST -> {
+                    val parsed = runCatching { parseBlocklist(rule.payload) }.getOrNull() ?: continue
+                    if (parsed.schedule.hasTimeWindow) continue
+                    if (!isDateAndWeekdayActive(parsed.dateRange, parsed.schedule.daysOfWeek, dateStr, todayISO)) continue
+                    if (matchesTarget(parsed.target, pkg, appGroups, extGroups)) {
+                        if (!hasAllDayBlock || rule.priority > maxBlockPriority) {
+                            hasAllDayBlock = true
+                            maxBlockPriority = rule.priority
+                        }
+                    }
+                }
             }
         }
+        if (hasAllDayAllow && (!hasAllDayBlock || maxAllowPriority > maxBlockPriority)) {
+            return null
+        }
+
         var minLimit: Long? = null
         for (rule in bundle.rules) {
             if (rule.moduleId != MODULE_ID_APP_USAGE || !rule.enabled || rule.ruleType != RuleTypes.DAILY_QUOTA) continue
-            val parsed = try {
-                parseDailyQuota(rule.payload)
-            } catch (_: Exception) {
-                continue
-            }
-            if (!matchesTarget(parsed.target, pkg, cat, appGroups, extGroups)) continue
+            val parsed = runCatching { parseDailyQuota(rule.payload) }.getOrNull() ?: continue
+            if (!isDateAndWeekdayActive(parsed.dateRange, parsed.daysOfWeek, dateStr, todayISO)) continue
+            if (!matchesTarget(parsed.target, pkg, appGroups, extGroups)) continue
             val lim = if (isWeekend) parsed.weekendLimitSec else parsed.weekdayLimitSec
             if (minLimit == null || lim < minLimit) {
                 minLimit = lim
@@ -1291,11 +1666,7 @@ object PolicyEvaluator {
     fun bundleReferencesAppGroups(bundle: PolicyBundle): Boolean {
         for (rule in bundle.rules) {
             if (rule.moduleId != MODULE_ID_APP_USAGE || !rule.enabled) continue
-            val target = try {
-                parseRuleTarget(rule.payload)
-            } catch (_: Exception) {
-                continue
-            }
+            val target = runCatching { parseRuleTarget(rule.payload) }.getOrNull() ?: continue
             if (target.type == TargetType.APP_GROUP) return true
         }
         for (grant in bundle.activeGrants) {
@@ -1304,11 +1675,7 @@ object PolicyEvaluator {
             val shGroup = (obj["app_group_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
             if (!shGroup.isNullOrEmpty()) return true
             if (obj["target"] != null || obj["target_type"] != null) {
-                val target = try {
-                    parseRuleTarget(obj)
-                } catch (_: Exception) {
-                    continue
-                }
+                val target = runCatching { parseRuleTarget(obj) }.getOrNull() ?: continue
                 if (target.type == TargetType.APP_GROUP) return true
             }
         }

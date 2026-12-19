@@ -477,11 +477,9 @@ export function GuardedRuntimeProvider({
       st: PersistedGuardedState,
       contSec: number,
     ): EvaluationResult => {
-      const catMap = buildCategoryMap(st.installedApps);
       const totalUsed = Object.values(st.dailyUsedByAppSec).reduce((acc, v) => acc + v, 0);
       return evaluateAppUsagePolicy(st.policyBundle, {
         packageId: pkg,
-        category: catMap[pkg] ?? 'other',
         nowUtcMs: Date.now(),
         serverSkewMs: serverSkewMsRef.current,
         timezoneOffsetMin: getDeviceTimezoneOffsetMin(),
@@ -491,11 +489,10 @@ export function GuardedRuntimeProvider({
         cooldownUntilByRuleMs: st.cooldownUntilByRuleMs,
         firedWarnings: st.firedWarnings,
         appGroups: st.appGroups,
-        appCategoryByPackage: catMap,
         extraLocalGrants: st.localGrants,
       });
     },
-    [buildCategoryMap],
+    [],
   );
 
   const scheduleHeartbeat = useCallback(() => {

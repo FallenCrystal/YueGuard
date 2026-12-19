@@ -37,7 +37,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.yueguard.android.engine.EffectiveDateRange
+import com.yueguard.android.engine.PolicyEvaluator
+import com.yueguard.android.engine.RuleDateStatus
 import com.yueguard.android.engine.RuleTypes
+import com.yueguard.android.engine.TargetType
 import com.yueguard.android.net.AlertEnvelope
 import com.yueguard.android.net.PolicyRule
 import com.yueguard.android.net.PresenceStates
@@ -202,11 +206,10 @@ private fun isRawCodeLike(text: String): Boolean =
     text.contains('_') && !text.contains(' ') && text.all { it.isLetterOrDigit() || it == '_' || it == '.' }
 
 fun formatRuleTypeLabel(ruleType: String): String = when (ruleType) {
+    RuleTypes.ALLOWLIST -> "白名单"
+    RuleTypes.BLOCKLIST -> "黑名单"
     RuleTypes.DAILY_QUOTA -> "每日限额"
     RuleTypes.SESSION_LIMIT -> "单次时长"
-    RuleTypes.SCHEDULE_BLOCK -> "禁玩时段"
-    RuleTypes.APP_BLOCK -> "禁止使用"
-    RuleTypes.WHITELIST -> "白名单"
     else -> ruleType
 }
 
@@ -217,64 +220,111 @@ fun formatRuleActionLabel(action: String?): String = when (action?.lowercase()) 
     else -> ""
 }
 
+fun formatWeekdaysLabel(days: List<Int>): String {
+    val sorted = days.distinct().sorted()
+    return when {
+        sorted.isEmpty() || sorted.size >= 7 -> "每天"
+        sorted == listOf(1, 2, 3, 4, 5) -> "工作日"
+        sorted == listOf(6, 7) -> "周末"
+        else -> sorted.joinToString("") {
+            when (it) {
+                1 -> "一"
+                2 -> "二"
+                3 -> "三"
+                4 -> "四"
+                5 -> "五"
+                6 -> "六"
+                else -> "日"
+            }
+        }.let { "周$it" }
+    }
+}
+
+fun formatRuleDateRangeBadge(dr: EffectiveDateRange, todayDate: String = LocalDate.now().toString()): String? {
+    if (!dr.isTemporary) return null
+    val range = when {
+        !dr.effectiveFrom.isNullOrEmpty() && !dr.effectiveTo.isNullOrEmpty() ->
+            if (dr.effectiveFrom == dr.effectiveTo) dr.effectiveFrom else "${dr.effectiveFrom} ~ ${dr.effectiveTo}"
+        !dr.effectiveFrom.isNullOrEmpty() -> "${dr.effectiveFrom} 起"
+        else -> "至 ${dr.effectiveTo}"
+    }
+    val statusSuffix = when (dr.statusOn(todayDate)) {
+        RuleDateStatus.UPCOMING -> "（未生效）"
+        RuleDateStatus.EXPIRED -> "（已过期）"
+        else -> ""
+    }
+    return "临时 $range$statusSuffix"
+}
+
 fun formatRuleSummary(
     rule: PolicyRule,
     resolveAppName: (String) -> String,
 ): String {
     val payload = rule.payload
-    val targetObj = payload["target"] as? JsonObject
-    val targetType = (targetObj?.get("type") as? JsonPrimitive)?.contentOrNull.orEmpty()
-    val targetVal = (targetObj?.get("value") as? JsonPrimitive)?.contentOrNull.orEmpty()
-    val targetLabel = when (targetType) {
-        "global" -> "全部应用"
-        "category" -> "${formatCategoryLabel(targetVal)}类应用"
-        "app_group" -> "应用分组"
-        else -> if (targetVal == "*") "全部应用" else resolveAppName(targetVal)
+    val target = runCatching { PolicyEvaluator.parseRuleTarget(payload) }.getOrNull()
+    val targetLabel = when (target?.type) {
+        TargetType.GLOBAL -> "全部应用"
+        TargetType.PACKAGE -> resolveAppName(target.value)
+        TargetType.PACKAGES -> {
+            val pkgs = target.packages
+            val names = pkgs.take(3).map { resolveAppName(it) }
+            if (pkgs.size > 3) "${names.joinToString("、")} 等${pkgs.size}个应用" else names.joinToString("、")
+        }
+        TargetType.APP_GROUP -> if (target.value.isNotBlank()) "应用分组 (${target.value})" else "应用分组"
+        null -> "未指定应用"
     }
+
+    val customLabel = (payload["label"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        .ifEmpty { (payload["reason"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty() }
+    val header = if (customLabel.isNotEmpty()) "$customLabel · $targetLabel" else targetLabel
 
     val action = formatRuleActionLabel((payload["action"] as? JsonPrimitive)?.contentOrNull)
     val actionSuffix = if (action.isNotBlank()) " · $action" else ""
 
     return when (rule.ruleType) {
+        RuleTypes.ALLOWLIST -> {
+            val tw = runCatching { PolicyEvaluator.parseOptionalTimeWindow(payload) }.getOrNull()
+            val timePart = when {
+                tw == null -> "全天"
+                tw.hasTimeWindow -> "${formatWeekdaysLabel(tw.daysOfWeek)} ${tw.startLocalTime}–${tw.endLocalTime}"
+                else -> "${formatWeekdaysLabel(tw.daysOfWeek)} 全天"
+            }
+            val bypass = (payload["bypass_quotas"] as? JsonPrimitive)?.contentOrNull != "false"
+            val quotaPart = if (bypass) "免除时长限额" else "仍受限额约束"
+            "$header · $timePart · $quotaPart"
+        }
+        RuleTypes.BLOCKLIST -> {
+            val tw = runCatching { PolicyEvaluator.parseOptionalTimeWindow(payload) }.getOrNull()
+            val timePart = when {
+                tw == null -> "全天"
+                tw.hasTimeWindow -> "${formatWeekdaysLabel(tw.daysOfWeek)} ${tw.startLocalTime}–${tw.endLocalTime}"
+                else -> "${formatWeekdaysLabel(tw.daysOfWeek)} 全天"
+            }
+            "$header · $timePart$actionSuffix"
+        }
         RuleTypes.DAILY_QUOTA -> {
-            val wd = (payload["weekday_limit_sec"] as? JsonPrimitive)?.longOrNull ?: 0L
-            val we = (payload["weekend_limit_sec"] as? JsonPrimitive)?.longOrNull ?: wd
-            "$targetLabel · 工作日 ${formatDurationSec(wd)} / 周末 ${formatDurationSec(we)}$actionSuffix"
+            val rawWd = (payload["weekday_limit_sec"] as? JsonPrimitive)?.longOrNull
+            val rawWe = (payload["weekend_limit_sec"] as? JsonPrimitive)?.longOrNull
+            val fallback = (payload["daily_limit_sec"] as? JsonPrimitive)?.longOrNull
+                ?: (payload["limit_sec"] as? JsonPrimitive)?.longOrNull
+            val wd = rawWd ?: rawWe ?: fallback ?: 0L
+            val we = rawWe ?: rawWd ?: fallback ?: 0L
+            val modeLabel = if ((payload["quota_mode"] as? JsonPrimitive)?.contentOrNull == "per_app") {
+                "独立配额"
+            } else {
+                "统一配额"
+            }
+            val days = runCatching { PolicyEvaluator.parseOptionalDaysOfWeek(payload) }.getOrDefault(emptyList())
+            val daySuffix = if (days.isNotEmpty() && days.size < 7) " · ${formatWeekdaysLabel(days)}" else ""
+            "$header · $modeLabel · 工作日 ${formatDurationSec(wd)} / 周末 ${formatDurationSec(we)}$daySuffix$actionSuffix"
         }
         RuleTypes.SESSION_LIMIT -> {
             val max = (payload["max_continuous_sec"] as? JsonPrimitive)?.longOrNull ?: 0L
             val cd = (payload["cooldown_sec"] as? JsonPrimitive)?.longOrNull ?: 0L
             val cdPart = if (cd > 0L) "，休息 ${formatDurationSec(cd)}" else ""
-            "$targetLabel · 单次 ${formatDurationSec(max)}$cdPart$actionSuffix"
+            "$header · 单次 ${formatDurationSec(max)}$cdPart$actionSuffix"
         }
-        RuleTypes.SCHEDULE_BLOCK -> {
-            val start = (payload["start_local_time"] as? JsonPrimitive)?.contentOrNull ?: "22:00"
-            val end = (payload["end_local_time"] as? JsonPrimitive)?.contentOrNull ?: "07:00"
-            val days = (payload["days_of_week"] as? JsonArray)
-                ?.mapNotNull { (it as? JsonPrimitive)?.intOrNull }
-                ?.sorted()
-                .orEmpty()
-            val daysLabel = when {
-                days.size >= 7 || days.isEmpty() -> "每天"
-                days == listOf(1, 2, 3, 4, 5) -> "工作日"
-                days == listOf(6, 7) -> "周末"
-                else -> days.joinToString("") {
-                    when (it) {
-                        1 -> "一"
-                        2 -> "二"
-                        3 -> "三"
-                        4 -> "四"
-                        5 -> "五"
-                        6 -> "六"
-                        else -> "日"
-                    }
-                }.let { "周$it" }
-            }
-            "$targetLabel · $daysLabel $start–$end$actionSuffix"
-        }
-        RuleTypes.APP_BLOCK -> "$targetLabel$actionSuffix"
-        RuleTypes.WHITELIST -> "$targetLabel · 始终允许"
-        else -> targetLabel
+        else -> header
     }
 }
 

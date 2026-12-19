@@ -80,14 +80,14 @@ def test_f07_mid_standby_policy_edit_zero_bytes_and_syncs_on_wake(
     admin_guardian.client.create_policy_rule(
         device_id,
         "app_usage",
-        "app_block",
+        "blocklist",
         {"package_id": "com.example.standbyblock", "action": "HARD_BLOCK"},
     ).assert_status(201)
     r2 = (
         admin_guardian.client.create_policy_rule(
             device_id,
             "app_usage",
-            "whitelist",
+            "allowlist",
             {"package_id": "com.example.standbysafe"},
         )
         .assert_status(201)
@@ -217,7 +217,7 @@ def test_f07_proxy_zero_byte_invariant_across_app_switch_tick_and_flush_in_stand
         admin_guardian.client.create_policy_rule(
             device_id,
             "app_usage",
-            "app_block",
+            "blocklist",
             {"package_id": "com.example.localblocked", "action": "HARD_BLOCK"},
         )
         .assert_status(201)

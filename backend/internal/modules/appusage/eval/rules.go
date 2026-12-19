@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/fallencrystal/yueguard/internal/protocol"
@@ -16,14 +17,15 @@ const (
 	ModuleID      = "app_usage"
 	ModuleVersion = "1.0.0"
 
-	RuleTypeDailyQuota    = "daily_quota"
-	RuleTypeSessionLimit  = "session_limit"
-	RuleTypeScheduleBlock = "schedule_block"
-	RuleTypeAppBlock      = "app_block"
-	RuleTypeWhitelist     = "whitelist"
+	RuleTypeAllowlist    = "allowlist"
+	RuleTypeBlocklist    = "blocklist"
+	RuleTypeDailyQuota   = "daily_quota"
+	RuleTypeSessionLimit = "session_limit"
 
 	statusBadRequest = 400
 	statusConflict   = 409
+
+	maxTargetPackages = 500
 )
 
 // TargetType identifies what scope an app_usage rule targets.
@@ -31,16 +33,16 @@ type TargetType string
 
 const (
 	TargetPackage  TargetType = "package"
+	TargetPackages TargetType = "packages"
 	TargetAppGroup TargetType = "app_group"
-	TargetCategory TargetType = "category"
 	TargetGlobal   TargetType = "global"
 )
 
 // RuleTarget specifies the target of an app_usage policy rule.
 type RuleTarget struct {
 	Type     TargetType `json:"type"`
-	Value    string     `json:"value"`
-	Packages []string   `json:"packages,omitempty"` // Optional inline fallback for app_group targets
+	Value    string     `json:"value,omitempty"`
+	Packages []string   `json:"packages,omitempty"` // Package list for packages target or inline fallback for app_group
 }
 
 // RuleAction defines the enforcement action configured on a policy rule.
@@ -52,7 +54,15 @@ const (
 	ActionHardBlock RuleAction = "hard_block"
 )
 
-// StandardCategories are the built-in app categories; custom lowercase slugs matching categoryRegexp are also allowed.
+// QuotaMode controls whether a daily_quota rule applies per matched app or as a shared pool across matched apps.
+type QuotaMode string
+
+const (
+	QuotaModeShared QuotaMode = "shared"
+	QuotaModePerApp QuotaMode = "per_app"
+)
+
+// StandardCategories are kept for inventory/analytics display compatibility (not usable as policy rule targets).
 var StandardCategories = []string{
 	"games",
 	"social",
@@ -77,48 +87,79 @@ func NormalizeCategory(cat string) string {
 	return strings.ToLower(strings.TrimSpace(cat))
 }
 
+// EffectiveDateRange restricts a temporary rule to an inclusive local-date window (YYYY-MM-DD).
+type EffectiveDateRange struct {
+	EffectiveFrom string // optional YYYY-MM-DD
+	EffectiveTo   string // optional YYYY-MM-DD
+}
+
+// IsTemporary reports whether either bound of the date range is set.
+func (d EffectiveDateRange) IsTemporary() bool {
+	return d.EffectiveFrom != "" || d.EffectiveTo != ""
+}
+
+// ContainsDate reports whether localDate (YYYY-MM-DD) falls within the inclusive date range.
+func (d EffectiveDateRange) ContainsDate(localDate string) bool {
+	if d.EffectiveFrom != "" && localDate < d.EffectiveFrom {
+		return false
+	}
+	if d.EffectiveTo != "" && localDate > d.EffectiveTo {
+		return false
+	}
+	return true
+}
+
+// TimeWindow represents optional weekday + local time-of-day scheduling (supports all-day and overnight wraps).
+type TimeWindow struct {
+	DaysOfWeek     []int // ISO 1=Mon..7=Sun, sorted & deduplicated (defaults to 1..7)
+	HasTimeWindow  bool
+	StartLocalTime string
+	EndLocalTime   string
+	StartMin       int // 0..1439
+	EndMin         int // 0..1440
+}
+
+// AllowlistRule is the validated form of an allowlist rule payload.
+type AllowlistRule struct {
+	Target       RuleTarget
+	Schedule     TimeWindow
+	DateRange    EffectiveDateRange
+	BypassQuotas bool
+	Label        string
+}
+
+// BlocklistRule is the validated form of a blocklist rule payload.
+type BlocklistRule struct {
+	Target    RuleTarget
+	Schedule  TimeWindow
+	DateRange EffectiveDateRange
+	Action    RuleAction
+	Label     string
+}
+
 // DailyQuotaRule is the validated form of a daily_quota rule payload.
 type DailyQuotaRule struct {
 	Target            RuleTarget
+	QuotaMode         QuotaMode
+	DaysOfWeek        []int
+	DateRange         EffectiveDateRange
 	WeekdayLimitSec   int64
 	WeekendLimitSec   int64
 	WarnThresholdsSec []int64
 	Action            RuleAction
+	Label             string
 }
 
 // SessionLimitRule is the validated form of a session_limit rule payload.
 type SessionLimitRule struct {
 	Target            RuleTarget
+	DaysOfWeek        []int
+	DateRange         EffectiveDateRange
 	MaxContinuousSec  int64
 	CooldownSec       int64
 	WarnThresholdsSec []int64
 	Action            RuleAction
-}
-
-// ScheduleBlockRule is the validated form of a schedule_block rule payload.
-type ScheduleBlockRule struct {
-	Target         RuleTarget
-	DaysOfWeek     []int // ISO 1=Mon..7=Sun, sorted & deduplicated
-	StartLocalTime string
-	EndLocalTime   string
-	StartMin       int // 0..1439
-	EndMin         int // 0..1440
-	Action         RuleAction
-	Label          string
-}
-
-// AppBlockRule is the validated form of an app_block rule payload.
-type AppBlockRule struct {
-	Target RuleTarget
-	Action RuleAction
-	Reason string
-}
-
-// WhitelistRule is the validated form of a whitelist rule payload.
-type WhitelistRule struct {
-	Target        RuleTarget
-	AlwaysAllowed bool
-	Reason        string
+	Label             string
 }
 
 func invalidPolicyErr(msg string) error {
@@ -154,6 +195,11 @@ func ParseRuleTarget(payload json.RawMessage) (RuleTarget, error) {
 func parseRuleTargetFromMap(obj map[string]json.RawMessage) (RuleTarget, error) {
 	var candidates []RuleTarget
 
+	// Explicitly reject legacy category shorthand if provided.
+	if rawCat, ok := obj["category"]; ok && !isJSONNull(rawCat) {
+		return RuleTarget{}, invalidPolicyErr("category target is not supported; use package, packages, app_group, or global")
+	}
+
 	// 1. Canonical "target" field (object or wildcard string "*" / "global")
 	if rawTarget, ok := obj["target"]; ok && !isJSONNull(rawTarget) {
 		trimmed := bytes.TrimSpace(rawTarget)
@@ -171,13 +217,24 @@ func parseRuleTargetFromMap(obj map[string]json.RawMessage) (RuleTarget, error) 
 		} else {
 			var t RuleTarget
 			if err := json.Unmarshal(trimmed, &t); err != nil {
-				return RuleTarget{}, invalidPolicyErr("target must be a valid object with type and value")
+				return RuleTarget{}, invalidPolicyErr("target must be a valid object")
+			}
+			// Allow top-level packages fallback when target.type == "packages" or "app_group" and target.packages is empty.
+			if len(t.Packages) == 0 && (strings.EqualFold(strings.TrimSpace(string(t.Type)), string(TargetPackages)) ||
+				strings.EqualFold(strings.TrimSpace(string(t.Type)), string(TargetAppGroup))) {
+				if rawPkgs, ok := obj["packages"]; ok && !isJSONNull(rawPkgs) {
+					var pkgs []string
+					if err := json.Unmarshal(rawPkgs, &pkgs); err != nil {
+						return RuleTarget{}, invalidPolicyErr("packages must be an array of strings")
+					}
+					t.Packages = pkgs
+				}
 			}
 			candidates = append(candidates, t)
 		}
 	}
 
-	// 2. Flat fields: target_type + target_value (or target_id)
+	// 2. Flat fields: target_type + target_value (or target_id) (+ optional packages)
 	rawTT, hasTT := obj["target_type"]
 	rawTV, hasTV := obj["target_value"]
 	rawTID, hasTID := obj["target_id"]
@@ -199,20 +256,24 @@ func parseRuleTargetFromMap(obj map[string]json.RawMessage) (RuleTarget, error) 
 				return RuleTarget{}, invalidPolicyErr("target_id must be a string")
 			}
 		}
-		candidates = append(candidates, RuleTarget{Type: TargetType(tt), Value: tv})
+		var pkgs []string
+		if rawPkgs, ok := obj["packages"]; ok && !isJSONNull(rawPkgs) {
+			if err := json.Unmarshal(rawPkgs, &pkgs); err != nil {
+				return RuleTarget{}, invalidPolicyErr("packages must be an array of strings")
+			}
+		}
+		candidates = append(candidates, RuleTarget{Type: TargetType(tt), Value: tv, Packages: pkgs})
 	}
 
-	// 3. Shorthand fields (package_id, app_group_id, category)
-	shorthandKeys := []struct {
+	// 3. Shorthand fields (package_id, app_group_id, or standalone packages array)
+	shorthandCount := 0
+	for _, sk := range []struct {
 		key string
 		typ TargetType
 	}{
 		{"package_id", TargetPackage},
 		{"app_group_id", TargetAppGroup},
-		{"category", TargetCategory},
-	}
-	shorthandCount := 0
-	for _, sk := range shorthandKeys {
+	} {
 		raw, ok := obj[sk.key]
 		if !ok || isJSONNull(raw) {
 			continue
@@ -229,8 +290,20 @@ func parseRuleTargetFromMap(obj map[string]json.RawMessage) (RuleTarget, error) 
 		candidates = append(candidates, RuleTarget{Type: sk.typ, Value: v})
 	}
 
+	// Standalone top-level "packages" array acts as TargetPackages shorthand when no other target was specified.
+	if len(candidates) == 0 {
+		if rawPkgs, ok := obj["packages"]; ok && !isJSONNull(rawPkgs) {
+			var pkgs []string
+			if err := json.Unmarshal(rawPkgs, &pkgs); err != nil {
+				return RuleTarget{}, invalidPolicyErr("packages must be an array of strings")
+			}
+			shorthandCount++
+			candidates = append(candidates, RuleTarget{Type: TargetPackages, Packages: pkgs})
+		}
+	}
+
 	if shorthandCount > 1 {
-		return RuleTarget{}, invalidPolicyErr("at most one shorthand target field (package_id, app_group_id, category) may be provided")
+		return RuleTarget{}, invalidPolicyErr("at most one shorthand target field (package_id, app_group_id, packages) may be provided")
 	}
 	if len(candidates) == 0 {
 		return RuleTarget{}, invalidPolicyErr("rule target is required")
@@ -246,7 +319,7 @@ func parseRuleTargetFromMap(obj map[string]json.RawMessage) (RuleTarget, error) 
 		if err != nil {
 			return RuleTarget{}, err
 		}
-		if other.Type != normalized.Type || other.Value != normalized.Value {
+		if !targetsEquivalent(normalized, other) {
 			return RuleTarget{}, invalidPolicyErr("conflicting target representations in rule payload")
 		}
 		if len(normalized.Packages) == 0 && len(other.Packages) > 0 {
@@ -254,18 +327,52 @@ func parseRuleTargetFromMap(obj map[string]json.RawMessage) (RuleTarget, error) 
 		}
 	}
 
-	// Optional top-level "packages" fallback for app_group targets if not already populated on target.
+	// Optional top-level "packages" fallback for app_group targets if not already populated.
 	if normalized.Type == TargetAppGroup && len(normalized.Packages) == 0 {
 		if rawPkgs, ok := obj["packages"]; ok && !isJSONNull(rawPkgs) {
 			var pkgs []string
 			if err := json.Unmarshal(rawPkgs, &pkgs); err != nil {
 				return RuleTarget{}, invalidPolicyErr("packages must be an array of strings")
 			}
-			normalized.Packages = sanitizePackages(pkgs)
+			clean, err := validatePackages(pkgs)
+			if err != nil {
+				return RuleTarget{}, err
+			}
+			normalized.Packages = clean
+		}
+	}
+	// Reject stray top-level "packages" for package/global targets.
+	if normalized.Type != TargetAppGroup && normalized.Type != TargetPackages {
+		if rawPkgs, ok := obj["packages"]; ok && !isJSONNull(rawPkgs) {
+			return RuleTarget{}, invalidPolicyErr("packages is only valid for packages or app_group targets")
 		}
 	}
 
 	return normalized, nil
+}
+
+func targetsEquivalent(a, b RuleTarget) bool {
+	if a.Type != b.Type || a.Value != b.Value {
+		return false
+	}
+	if a.Type == TargetPackages || (a.Type == TargetAppGroup && (len(a.Packages) > 0 || len(b.Packages) > 0)) {
+		if a.Type == TargetAppGroup && (len(a.Packages) == 0 || len(b.Packages) == 0) {
+			return true
+		}
+		if len(a.Packages) != len(b.Packages) {
+			return false
+		}
+		sa := append([]string(nil), a.Packages...)
+		sb := append([]string(nil), b.Packages...)
+		sort.Strings(sa)
+		sort.Strings(sb)
+		for i := range sa {
+			if sa[i] != sb[i] {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func normalizeAndValidateTarget(t RuleTarget) (RuleTarget, error) {
@@ -286,28 +393,39 @@ func normalizeAndValidateTarget(t RuleTarget) (RuleTarget, error) {
 			return RuleTarget{}, invalidPolicyErr("package target value must be 1..255 non-whitespace characters")
 		}
 		t.Packages = nil
+	case TargetPackages:
+		clean, err := validatePackages(t.Packages)
+		if err != nil {
+			return RuleTarget{}, err
+		}
+		if len(clean) == 0 {
+			return RuleTarget{}, invalidPolicyErr("packages target requires at least one package ID")
+		}
+		t.Value = ""
+		t.Packages = clean
 	case TargetAppGroup:
 		n := utf8.RuneCountInString(t.Value)
 		if n < 1 || n > 255 {
 			return RuleTarget{}, invalidPolicyErr("app_group target value must be 1..255 characters")
 		}
 		if len(t.Packages) > 0 {
-			t.Packages = sanitizePackages(t.Packages)
+			clean, err := validatePackages(t.Packages)
+			if err != nil {
+				return RuleTarget{}, err
+			}
+			t.Packages = clean
 		}
-	case TargetCategory:
-		t.Value = NormalizeCategory(t.Value)
-		if !IsValidCategory(t.Value) {
-			return RuleTarget{}, invalidPolicyErr("category target value must match ^[a-z][a-z0-9_-]{0,31}$")
-		}
-		t.Packages = nil
 	default:
-		return RuleTarget{}, invalidPolicyErr("target.type must be one of package, app_group, category, global")
+		return RuleTarget{}, invalidPolicyErr("target.type must be one of package, packages, app_group, global")
 	}
 
 	return t, nil
 }
 
-func sanitizePackages(pkgs []string) []string {
+func validatePackages(pkgs []string) ([]string, error) {
+	if len(pkgs) > maxTargetPackages {
+		return nil, invalidPolicyErr(fmt.Sprintf("packages may contain at most %d items", maxTargetPackages))
+	}
 	seen := make(map[string]struct{}, len(pkgs))
 	out := make([]string, 0, len(pkgs))
 	for _, p := range pkgs {
@@ -315,13 +433,187 @@ func sanitizePackages(pkgs []string) []string {
 		if p == "" {
 			continue
 		}
+		n := utf8.RuneCountInString(p)
+		if n > 255 || strings.ContainsAny(p, " \t\r\n") {
+			return nil, invalidPolicyErr("each package ID must be 1..255 non-whitespace characters")
+		}
 		if _, dup := seen[p]; dup {
 			continue
 		}
 		seen[p] = struct{}{}
 		out = append(out, p)
 	}
-	return out
+	return out, nil
+}
+
+func parseDateYYYYMMDD(raw string, field string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if len(s) != 10 {
+		return "", invalidPolicyErr(field + " must be formatted as YYYY-MM-DD")
+	}
+	if _, err := time.Parse("2006-01-02", s); err != nil {
+		return "", invalidPolicyErr(field + " must be a valid YYYY-MM-DD calendar date")
+	}
+	return s, nil
+}
+
+func parseEffectiveDateRange(obj map[string]json.RawMessage) (EffectiveDateRange, error) {
+	var dr EffectiveDateRange
+	if raw, ok := obj["effective_from"]; ok && !isJSONNull(raw) {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return EffectiveDateRange{}, invalidPolicyErr("effective_from must be a string (YYYY-MM-DD)")
+		}
+		parsed, err := parseDateYYYYMMDD(s, "effective_from")
+		if err != nil {
+			return EffectiveDateRange{}, err
+		}
+		dr.EffectiveFrom = parsed
+	}
+	if raw, ok := obj["effective_to"]; ok && !isJSONNull(raw) {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return EffectiveDateRange{}, invalidPolicyErr("effective_to must be a string (YYYY-MM-DD)")
+		}
+		parsed, err := parseDateYYYYMMDD(s, "effective_to")
+		if err != nil {
+			return EffectiveDateRange{}, err
+		}
+		dr.EffectiveTo = parsed
+	}
+	if dr.EffectiveFrom != "" && dr.EffectiveTo != "" && dr.EffectiveFrom > dr.EffectiveTo {
+		return EffectiveDateRange{}, invalidPolicyErr("effective_from must be on or before effective_to")
+	}
+	return dr, nil
+}
+
+var allISOWeekdays = []int{1, 2, 3, 4, 5, 6, 7}
+
+func parseOptionalDaysOfWeek(obj map[string]json.RawMessage) ([]int, error) {
+	rawDays, ok := obj["days_of_week"]
+	if !ok || isJSONNull(rawDays) {
+		cp := make([]int, len(allISOWeekdays))
+		copy(cp, allISOWeekdays)
+		return cp, nil
+	}
+	var days []int
+	if err := json.Unmarshal(rawDays, &days); err != nil {
+		return nil, invalidPolicyErr("days_of_week must be an array of integers (1..7)")
+	}
+	if len(days) == 0 {
+		return nil, invalidPolicyErr("days_of_week must not be empty when specified")
+	}
+	seenDay := make(map[int]struct{}, len(days))
+	cleanDays := make([]int, 0, len(days))
+	for _, d := range days {
+		if d < 1 || d > 7 {
+			return nil, invalidPolicyErr("days_of_week entries must be in 1..7 (1=Mon..7=Sun)")
+		}
+		if _, dup := seenDay[d]; dup {
+			continue
+		}
+		seenDay[d] = struct{}{}
+		cleanDays = append(cleanDays, d)
+	}
+	sort.Ints(cleanDays)
+	return cleanDays, nil
+}
+
+func parseHHMM(s string, allow24 bool) (int, error) {
+	s = strings.TrimSpace(s)
+	if len(s) != 5 || s[2] != ':' {
+		return 0, invalidPolicyErr("time must be formatted as HH:MM")
+	}
+	for _, idx := range []int{0, 1, 3, 4} {
+		if s[idx] < '0' || s[idx] > '9' {
+			return 0, invalidPolicyErr("time must be formatted as HH:MM")
+		}
+	}
+	hh := int(s[0]-'0')*10 + int(s[1]-'0')
+	mm := int(s[3]-'0')*10 + int(s[4]-'0')
+	if allow24 && hh == 24 && mm == 0 {
+		return 1440, nil
+	}
+	if hh < 0 || hh > 23 || mm < 0 || mm > 59 {
+		return 0, invalidPolicyErr("time out of range (expected 00:00..23:59)")
+	}
+	return hh*60 + mm, nil
+}
+
+func parseOptionalTimeWindow(obj map[string]json.RawMessage) (TimeWindow, error) {
+	days, err := parseOptionalDaysOfWeek(obj)
+	if err != nil {
+		return TimeWindow{}, err
+	}
+
+	var startStr, endStr string
+	if raw, ok := obj["start_local_time"]; ok && !isJSONNull(raw) {
+		if err := json.Unmarshal(raw, &startStr); err != nil {
+			return TimeWindow{}, invalidPolicyErr("start_local_time must be a string (HH:MM)")
+		}
+		startStr = strings.TrimSpace(startStr)
+	}
+	if raw, ok := obj["end_local_time"]; ok && !isJSONNull(raw) {
+		if err := json.Unmarshal(raw, &endStr); err != nil {
+			return TimeWindow{}, invalidPolicyErr("end_local_time must be a string (HH:MM)")
+		}
+		endStr = strings.TrimSpace(endStr)
+	}
+
+	if startStr == "" && endStr == "" {
+		return TimeWindow{
+			DaysOfWeek:    days,
+			HasTimeWindow: false,
+		}, nil
+	}
+	if startStr == "" || endStr == "" {
+		return TimeWindow{}, invalidPolicyErr("both start_local_time and end_local_time are required when specifying a time window")
+	}
+
+	startMin, err := parseHHMM(startStr, false)
+	if err != nil {
+		return TimeWindow{}, invalidPolicyErr("start_local_time: " + err.Error())
+	}
+	endMin, err := parseHHMM(endStr, true)
+	if err != nil {
+		return TimeWindow{}, invalidPolicyErr("end_local_time: " + err.Error())
+	}
+	if startMin == endMin {
+		return TimeWindow{}, invalidPolicyErr("start_local_time and end_local_time must differ")
+	}
+
+	return TimeWindow{
+		DaysOfWeek:     days,
+		HasTimeWindow:  true,
+		StartLocalTime: startStr,
+		EndLocalTime:   endStr,
+		StartMin:       startMin,
+		EndMin:         endMin,
+	}, nil
+}
+
+func parseOptionalLabelOrReason(obj map[string]json.RawMessage) (string, error) {
+	for _, key := range []string{"label", "reason"} {
+		raw, ok := obj[key]
+		if !ok || isJSONNull(raw) {
+			continue
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return "", invalidPolicyErr(key + " must be a string")
+		}
+		s = strings.TrimSpace(s)
+		if utf8.RuneCountInString(s) > 256 {
+			return "", invalidPolicyErr(key + " must not exceed 256 characters")
+		}
+		if s != "" {
+			return s, nil
+		}
+	}
+	return "", nil
 }
 
 func parseWarnThresholds(raw json.RawMessage) ([]int64, error) {
@@ -379,6 +671,26 @@ func parseAction(raw json.RawMessage, allowWarn bool, defaultAction RuleAction) 
 	}
 }
 
+func parseQuotaMode(raw json.RawMessage) (QuotaMode, error) {
+	if isJSONNull(raw) {
+		return QuotaModeShared, nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", invalidPolicyErr("quota_mode must be a string")
+	}
+	m := QuotaMode(strings.ToLower(strings.TrimSpace(s)))
+	if m == "" {
+		return QuotaModeShared, nil
+	}
+	switch m {
+	case QuotaModeShared, QuotaModePerApp:
+		return m, nil
+	default:
+		return "", invalidPolicyErr("quota_mode must be 'shared' or 'per_app'")
+	}
+}
+
 func parseOptionalInt64(obj map[string]json.RawMessage, key string) (*int64, error) {
 	raw, ok := obj[key]
 	if !ok || isJSONNull(raw) {
@@ -391,6 +703,80 @@ func parseOptionalInt64(obj map[string]json.RawMessage, key string) (*int64, err
 	return &v, nil
 }
 
+// ParseAllowlist parses and validates an allowlist rule payload.
+func ParseAllowlist(payload json.RawMessage) (AllowlistRule, error) {
+	obj, err := decodePayloadObject(payload)
+	if err != nil {
+		return AllowlistRule{}, err
+	}
+	target, err := parseRuleTargetFromMap(obj)
+	if err != nil {
+		return AllowlistRule{}, err
+	}
+	sched, err := parseOptionalTimeWindow(obj)
+	if err != nil {
+		return AllowlistRule{}, err
+	}
+	dr, err := parseEffectiveDateRange(obj)
+	if err != nil {
+		return AllowlistRule{}, err
+	}
+	bypassQuotas := true
+	if raw, ok := obj["bypass_quotas"]; ok && !isJSONNull(raw) {
+		var b bool
+		if err := json.Unmarshal(raw, &b); err != nil {
+			return AllowlistRule{}, invalidPolicyErr("bypass_quotas must be a boolean")
+		}
+		bypassQuotas = b
+	}
+	label, err := parseOptionalLabelOrReason(obj)
+	if err != nil {
+		return AllowlistRule{}, err
+	}
+	return AllowlistRule{
+		Target:       target,
+		Schedule:     sched,
+		DateRange:    dr,
+		BypassQuotas: bypassQuotas,
+		Label:        label,
+	}, nil
+}
+
+// ParseBlocklist parses and validates a blocklist rule payload.
+func ParseBlocklist(payload json.RawMessage) (BlocklistRule, error) {
+	obj, err := decodePayloadObject(payload)
+	if err != nil {
+		return BlocklistRule{}, err
+	}
+	target, err := parseRuleTargetFromMap(obj)
+	if err != nil {
+		return BlocklistRule{}, err
+	}
+	sched, err := parseOptionalTimeWindow(obj)
+	if err != nil {
+		return BlocklistRule{}, err
+	}
+	dr, err := parseEffectiveDateRange(obj)
+	if err != nil {
+		return BlocklistRule{}, err
+	}
+	action, err := parseAction(obj["action"], false, ActionHardBlock)
+	if err != nil {
+		return BlocklistRule{}, err
+	}
+	label, err := parseOptionalLabelOrReason(obj)
+	if err != nil {
+		return BlocklistRule{}, err
+	}
+	return BlocklistRule{
+		Target:    target,
+		Schedule:  sched,
+		DateRange: dr,
+		Action:    action,
+		Label:     label,
+	}, nil
+}
+
 // ParseDailyQuota parses and validates a daily_quota rule payload.
 func ParseDailyQuota(payload json.RawMessage) (DailyQuotaRule, error) {
 	obj, err := decodePayloadObject(payload)
@@ -398,6 +784,18 @@ func ParseDailyQuota(payload json.RawMessage) (DailyQuotaRule, error) {
 		return DailyQuotaRule{}, err
 	}
 	target, err := parseRuleTargetFromMap(obj)
+	if err != nil {
+		return DailyQuotaRule{}, err
+	}
+	quotaMode, err := parseQuotaMode(obj["quota_mode"])
+	if err != nil {
+		return DailyQuotaRule{}, err
+	}
+	days, err := parseOptionalDaysOfWeek(obj)
+	if err != nil {
+		return DailyQuotaRule{}, err
+	}
+	dr, err := parseEffectiveDateRange(obj)
 	if err != nil {
 		return DailyQuotaRule{}, err
 	}
@@ -451,13 +849,21 @@ func ParseDailyQuota(payload json.RawMessage) (DailyQuotaRule, error) {
 	if err != nil {
 		return DailyQuotaRule{}, err
 	}
+	label, err := parseOptionalLabelOrReason(obj)
+	if err != nil {
+		return DailyQuotaRule{}, err
+	}
 
 	return DailyQuotaRule{
 		Target:            target,
+		QuotaMode:         quotaMode,
+		DaysOfWeek:        days,
+		DateRange:         dr,
 		WeekdayLimitSec:   *weekday,
 		WeekendLimitSec:   *weekend,
 		WarnThresholdsSec: warns,
 		Action:            action,
+		Label:             label,
 	}, nil
 }
 
@@ -468,6 +874,14 @@ func ParseSessionLimit(payload json.RawMessage) (SessionLimitRule, error) {
 		return SessionLimitRule{}, err
 	}
 	target, err := parseRuleTargetFromMap(obj)
+	if err != nil {
+		return SessionLimitRule{}, err
+	}
+	days, err := parseOptionalDaysOfWeek(obj)
+	if err != nil {
+		return SessionLimitRule{}, err
+	}
+	dr, err := parseEffectiveDateRange(obj)
 	if err != nil {
 		return SessionLimitRule{}, err
 	}
@@ -500,270 +914,48 @@ func ParseSessionLimit(payload json.RawMessage) (SessionLimitRule, error) {
 	if err != nil {
 		return SessionLimitRule{}, err
 	}
+	label, err := parseOptionalLabelOrReason(obj)
+	if err != nil {
+		return SessionLimitRule{}, err
+	}
 
 	return SessionLimitRule{
 		Target:            target,
+		DaysOfWeek:        days,
+		DateRange:         dr,
 		MaxContinuousSec:  *maxCont,
 		CooldownSec:       cooldown,
 		WarnThresholdsSec: warns,
 		Action:            action,
+		Label:             label,
 	}, nil
 }
 
-func parseHHMM(s string, allow24 bool) (int, error) {
-	s = strings.TrimSpace(s)
-	if len(s) != 5 || s[2] != ':' {
-		return 0, invalidPolicyErr("time must be formatted as HH:MM")
-	}
-	for _, idx := range []int{0, 1, 3, 4} {
-		if s[idx] < '0' || s[idx] > '9' {
-			return 0, invalidPolicyErr("time must be formatted as HH:MM")
-		}
-	}
-	hh := int(s[0]-'0')*10 + int(s[1]-'0')
-	mm := int(s[3]-'0')*10 + int(s[4]-'0')
-	if allow24 && hh == 24 && mm == 0 {
-		return 1440, nil
-	}
-	if hh < 0 || hh > 23 || mm < 0 || mm > 59 {
-		return 0, invalidPolicyErr("time out of range (expected 00:00..23:59)")
-	}
-	return hh*60 + mm, nil
-}
-
-// ParseScheduleBlock parses and validates a schedule_block rule payload.
-func ParseScheduleBlock(payload json.RawMessage) (ScheduleBlockRule, error) {
-	obj, err := decodePayloadObject(payload)
-	if err != nil {
-		return ScheduleBlockRule{}, err
-	}
-	target, err := parseRuleTargetFromMap(obj)
-	if err != nil {
-		return ScheduleBlockRule{}, err
-	}
-
-	rawDays, ok := obj["days_of_week"]
-	if !ok || isJSONNull(rawDays) {
-		return ScheduleBlockRule{}, invalidPolicyErr("days_of_week is required")
-	}
-	var days []int
-	if err := json.Unmarshal(rawDays, &days); err != nil {
-		return ScheduleBlockRule{}, invalidPolicyErr("days_of_week must be an array of integers (1..7)")
-	}
-	if len(days) == 0 {
-		return ScheduleBlockRule{}, invalidPolicyErr("days_of_week must not be empty")
-	}
-	seenDay := make(map[int]struct{}, len(days))
-	cleanDays := make([]int, 0, len(days))
-	for _, d := range days {
-		if d < 1 || d > 7 {
-			return ScheduleBlockRule{}, invalidPolicyErr("days_of_week entries must be in 1..7 (1=Mon..7=Sun)")
-		}
-		if _, dup := seenDay[d]; dup {
-			continue
-		}
-		seenDay[d] = struct{}{}
-		cleanDays = append(cleanDays, d)
-	}
-	sort.Ints(cleanDays)
-
-	var startStr, endStr string
-	if raw, ok := obj["start_local_time"]; !ok || isJSONNull(raw) {
-		return ScheduleBlockRule{}, invalidPolicyErr("start_local_time is required")
-	} else if err := json.Unmarshal(raw, &startStr); err != nil {
-		return ScheduleBlockRule{}, invalidPolicyErr("start_local_time must be a string (HH:MM)")
-	}
-	if raw, ok := obj["end_local_time"]; !ok || isJSONNull(raw) {
-		return ScheduleBlockRule{}, invalidPolicyErr("end_local_time is required")
-	} else if err := json.Unmarshal(raw, &endStr); err != nil {
-		return ScheduleBlockRule{}, invalidPolicyErr("end_local_time must be a string (HH:MM)")
-	}
-
-	startMin, err := parseHHMM(startStr, false)
-	if err != nil {
-		return ScheduleBlockRule{}, invalidPolicyErr("start_local_time: " + err.Error())
-	}
-	endMin, err := parseHHMM(endStr, true)
-	if err != nil {
-		return ScheduleBlockRule{}, invalidPolicyErr("end_local_time: " + err.Error())
-	}
-	if startMin == endMin {
-		return ScheduleBlockRule{}, invalidPolicyErr("start_local_time and end_local_time must differ")
-	}
-
-	action, err := parseAction(obj["action"], false, ActionHardBlock)
-	if err != nil {
-		return ScheduleBlockRule{}, err
-	}
-
-	var label string
-	if raw, ok := obj["label"]; ok && !isJSONNull(raw) {
-		if err := json.Unmarshal(raw, &label); err != nil {
-			return ScheduleBlockRule{}, invalidPolicyErr("label must be a string")
-		}
-		label = strings.TrimSpace(label)
-		if utf8.RuneCountInString(label) > 120 {
-			return ScheduleBlockRule{}, invalidPolicyErr("label must not exceed 120 characters")
-		}
-	}
-
-	return ScheduleBlockRule{
-		Target:         target,
-		DaysOfWeek:     cleanDays,
-		StartLocalTime: strings.TrimSpace(startStr),
-		EndLocalTime:   strings.TrimSpace(endStr),
-		StartMin:       startMin,
-		EndMin:         endMin,
-		Action:         action,
-		Label:          label,
-	}, nil
-}
-
-// ParseAppBlock parses and validates an app_block rule payload.
-func ParseAppBlock(payload json.RawMessage) (AppBlockRule, error) {
-	obj, err := decodePayloadObject(payload)
-	if err != nil {
-		return AppBlockRule{}, err
-	}
-	target, err := parseRuleTargetFromMap(obj)
-	if err != nil {
-		return AppBlockRule{}, err
-	}
-	if target.Type == TargetGlobal {
-		return AppBlockRule{}, invalidPolicyErr("app_block target cannot be global")
-	}
-
-	action, err := parseAction(obj["action"], false, ActionHardBlock)
-	if err != nil {
-		return AppBlockRule{}, err
-	}
-
-	var reason string
-	if raw, ok := obj["reason"]; ok && !isJSONNull(raw) {
-		if err := json.Unmarshal(raw, &reason); err != nil {
-			return AppBlockRule{}, invalidPolicyErr("reason must be a string")
-		}
-		reason = strings.TrimSpace(reason)
-		if utf8.RuneCountInString(reason) > 256 {
-			return AppBlockRule{}, invalidPolicyErr("reason must not exceed 256 characters")
-		}
-	}
-
-	return AppBlockRule{
-		Target: target,
-		Action: action,
-		Reason: reason,
-	}, nil
-}
-
-// ParseWhitelist parses and validates a whitelist rule payload.
-func ParseWhitelist(payload json.RawMessage) (WhitelistRule, error) {
-	obj, err := decodePayloadObject(payload)
-	if err != nil {
-		return WhitelistRule{}, err
-	}
-	target, err := parseRuleTargetFromMap(obj)
-	if err != nil {
-		return WhitelistRule{}, err
-	}
-	if target.Type != TargetPackage {
-		return WhitelistRule{}, invalidPolicyErr("whitelist target must be of type 'package'")
-	}
-
-	alwaysAllowed := true
-	if raw, ok := obj["always_allowed"]; ok && !isJSONNull(raw) {
-		var b bool
-		if err := json.Unmarshal(raw, &b); err != nil {
-			return WhitelistRule{}, invalidPolicyErr("always_allowed must be a boolean")
-		}
-		if !b {
-			return WhitelistRule{}, invalidPolicyErr("whitelist always_allowed cannot be false")
-		}
-		alwaysAllowed = b
-	}
-
-	var reason string
-	if raw, ok := obj["reason"]; ok && !isJSONNull(raw) {
-		if err := json.Unmarshal(raw, &reason); err != nil {
-			return WhitelistRule{}, invalidPolicyErr("reason must be a string")
-		}
-		reason = strings.TrimSpace(reason)
-		if utf8.RuneCountInString(reason) > 256 {
-			return WhitelistRule{}, invalidPolicyErr("reason must not exceed 256 characters")
-		}
-	}
-
-	return WhitelistRule{
-		Target:        target,
-		AlwaysAllowed: alwaysAllowed,
-		Reason:        reason,
-	}, nil
-}
-
-// ValidateRulePayload validates any of the 5 app_usage rule types (schema_version == 1).
+// ValidateRulePayload validates any of the 4 app_usage rule types (schema_version == 1).
 func ValidateRulePayload(ruleType string, schemaVersion int, payload json.RawMessage) error {
 	if schemaVersion != 1 {
 		return invalidPolicyErr("schema_version must be 1")
 	}
 	switch ruleType {
+	case RuleTypeAllowlist:
+		_, err := ParseAllowlist(payload)
+		return err
+	case RuleTypeBlocklist:
+		_, err := ParseBlocklist(payload)
+		return err
 	case RuleTypeDailyQuota:
 		_, err := ParseDailyQuota(payload)
 		return err
 	case RuleTypeSessionLimit:
 		_, err := ParseSessionLimit(payload)
 		return err
-	case RuleTypeScheduleBlock:
-		_, err := ParseScheduleBlock(payload)
-		return err
-	case RuleTypeAppBlock:
-		_, err := ParseAppBlock(payload)
-		return err
-	case RuleTypeWhitelist:
-		_, err := ParseWhitelist(payload)
-		return err
 	default:
-		return invalidPolicyErr(fmt.Sprintf("unknown app_usage rule_type %q", ruleType))
+		return invalidPolicyErr(fmt.Sprintf("unknown app_usage rule_type %q (supported: allowlist, blocklist, daily_quota, session_limit)", ruleType))
 	}
 }
 
-// CheckRuleConflict performs pure in-memory cross-rule conflict checking (safe inside SQLite write tx).
-// Rejects conflicting enabled same-package app_block + whitelist rules with 409 CONFLICT.
-func CheckRuleConflict(candidate protocol.PolicyRule, existing []protocol.PolicyRule) error {
-	if candidate.ModuleID != ModuleID || !candidate.Enabled {
-		return nil
-	}
-	if candidate.RuleType != RuleTypeAppBlock && candidate.RuleType != RuleTypeWhitelist {
-		return nil
-	}
-	candTarget, err := ParseRuleTarget(candidate.Payload)
-	if err != nil || candTarget.Type != TargetPackage {
-		return nil
-	}
-	candID := candidate.CanonicalID()
-
-	for _, ex := range existing {
-		if ex.ModuleID != ModuleID || !ex.Enabled {
-			continue
-		}
-		if candID != "" && ex.CanonicalID() == candID {
-			continue
-		}
-		isOpposite := (candidate.RuleType == RuleTypeAppBlock && ex.RuleType == RuleTypeWhitelist) ||
-			(candidate.RuleType == RuleTypeWhitelist && ex.RuleType == RuleTypeAppBlock)
-		if !isOpposite {
-			continue
-		}
-		exTarget, err := ParseRuleTarget(ex.Payload)
-		if err != nil || exTarget.Type != TargetPackage {
-			continue
-		}
-		if exTarget.Value == candTarget.Value {
-			return protocol.NewAPIError(
-				statusConflict,
-				"CONFLICT",
-				fmt.Sprintf("conflicting %s and %s rule for package %q", candidate.RuleType, ex.RuleType, candTarget.Value),
-			)
-		}
-	}
+// CheckRuleConflict performs pure in-memory cross-rule conflict checking.
+// Allowlist and blocklist rules intentionally coexist and resolve deterministically by priority.
+func CheckRuleConflict(_ protocol.PolicyRule, _ []protocol.PolicyRule) error {
 	return nil
 }

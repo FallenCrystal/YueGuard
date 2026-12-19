@@ -78,7 +78,7 @@ def test_s01_bedtime_schedule_quota_extra_time_approval_and_analytics_csv(
             guardian.client.create_policy_rule(
                 device_id,
                 "app_usage",
-                "schedule_block",
+                "blocklist",
                 {
                     "label": "月宝乖乖睡觉",
                     "package_id": "com.yueguard.game.bedtime",
@@ -302,7 +302,7 @@ def test_s02_strict_zero_standby_network_mid_standby_edit_and_wake_sync(
             guardian.client.create_policy_rule(
                 device_id,
                 "app_usage",
-                "app_block",
+                "blocklist",
                 {"package_id": "com.standby.queued.game", "action": "HARD_BLOCK"},
             )
             .assert_status(201)

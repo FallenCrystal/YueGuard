@@ -401,7 +401,12 @@ private fun formatReasonLabel(reason: String, ruleType: String): String = when (
     "daily_quota_exhausted" -> "今日可用时长已用完"
     "session_limit_exhausted" -> "已达到单次使用上限"
     "session_cooldown" -> "正在休息间隔中"
+    "blocklisted" -> "当前处于黑名单管控中"
     "app_blocked" -> "家长已禁用此应用"
     "schedule_blocked" -> "当前处于禁玩时段"
-    else -> if (ruleType == "schedule_block") "当前处于禁玩时段" else "当前不可使用"
+    else -> when {
+        reason.isNotBlank() && reason !in setOf("allowed", "allowlisted", "system_mandatory_whitelist") -> reason
+        ruleType == "blocklist" -> "当前处于黑名单管控中"
+        else -> "当前不可使用"
+    }
 }

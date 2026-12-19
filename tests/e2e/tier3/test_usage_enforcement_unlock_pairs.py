@@ -58,7 +58,7 @@ def test_t3_f04_f10_optimistic_policy_concurrency_and_push_with_nine_tier_enforc
         admin_guardian.client.create_policy_rule(
             device_id,
             "app_usage",
-            "app_block",
+            "blocklist",
             {"package_id": "com.blocked.app", "action": "HARD_BLOCK"},
             if_match=etag0,
         )
@@ -69,26 +69,20 @@ def test_t3_f04_f10_optimistic_policy_concurrency_and_push_with_nine_tier_enforc
     v1 = int(r1["policy_version"])
     assert v1 == v0 + 1
 
-    # Stale If-Match, stale expected_policy_version, and conflicting same-package whitelist all return 409.
+    # Stale If-Match and stale expected_policy_version both return 409.
     admin_guardian.client.create_policy_rule(
         device_id,
         "app_usage",
-        "app_block",
+        "blocklist",
         {"package_id": "com.other.app", "action": "HARD_BLOCK"},
         if_match=etag0,
     ).assert_error(409)
     admin_guardian.client.create_policy_rule(
         device_id,
         "app_usage",
-        "app_block",
+        "blocklist",
         {"package_id": "com.other.app", "action": "HARD_BLOCK"},
         expected_policy_version=v0,
-    ).assert_error(409)
-    admin_guardian.client.create_policy_rule(
-        device_id,
-        "app_usage",
-        "whitelist",
-        {"package_id": "com.blocked.app"},
     ).assert_error(409)
 
     # Confirm policy_version did not mutate across any rejected 409 request.
@@ -121,7 +115,7 @@ def test_t3_f04_f10_optimistic_policy_concurrency_and_push_with_nine_tier_enforc
             rule_id,
             {
                 "module_id": "app_usage",
-                "rule_type": "app_block",
+                "rule_type": "blocklist",
                 "schema_version": 1,
                 "enabled": True,
                 "priority": 100,
@@ -549,7 +543,7 @@ def test_t3_f08_f10_clock_skew_and_soft_block_bypass_telemetry_with_enforcement_
             guardian.client.create_policy_rule(
                 device_id,
                 "app_usage",
-                "app_block",
+                "blocklist",
                 {"package_id": "com.social.feed", "action": "SOFT_BLOCK"},
             )
             .assert_status(201)
@@ -689,7 +683,7 @@ def test_t3_f10_f11_nine_tier_precedence_with_extra_time_unlock_approval_and_den
             admin_guardian.client.create_policy_rule(
                 device_id,
                 "app_usage",
-                "app_block",
+                "blocklist",
                 {"package_id": "com.hardblocked.game", "action": "HARD_BLOCK"},
             )
             .assert_status(201)

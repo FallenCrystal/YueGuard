@@ -837,23 +837,31 @@ class GuardCoordinator(
 
     private fun evaluatePackageLocked(
         packageId: String,
-        category: String,
+        @Suppress("UNUSED_PARAMETER") category: String,
         nowUtcMs: Long,
         nowMonoMs: Long,
         tzMin: Int,
     ): EvalResult {
         val active = usageState.activeSession
-        val activeElapsedMs = if (active != null && active.packageId == packageId) {
+        val activeTotalElapsedMs = if (active != null) {
             maxOf(0L, nowMonoMs - active.startedMonoMs) + active.accumulatedMs
         } else {
             0L
         }
-        val pkgUsedMs = (usageState.dailyAppUsedMs[packageId] ?: 0L) + activeElapsedMs
-        val catUsedMap = usageState.dailyCategoryUsedMs.toMutableMap()
-        if (activeElapsedMs > 0L) {
-            catUsedMap[category] = (catUsedMap[category] ?: 0L) + activeElapsedMs
+        val activeElapsedMs = if (active != null && active.packageId == packageId) {
+            activeTotalElapsedMs
+        } else {
+            0L
         }
-        val globalUsedMs = usageState.dailyGlobalUsedMs + activeElapsedMs
+        val pkgUsedMs = (usageState.dailyAppUsedMs[packageId] ?: 0L) + activeElapsedMs
+        val globalUsedMs = usageState.dailyGlobalUsedMs + activeTotalElapsedMs
+
+        val pkgUsedTodayMsMap = usageState.dailyAppUsedMs.toMutableMap()
+        if (active != null) {
+            pkgUsedTodayMsMap[active.packageId] = (usageState.dailyAppUsedMs[active.packageId] ?: 0L) + activeTotalElapsedMs
+        }
+        pkgUsedTodayMsMap[packageId] = pkgUsedMs
+        val pkgUsedTodayMap = pkgUsedTodayMsMap.mapValues { it.value / 1000L }
 
         val groupUsedSec = mutableMapOf<String, Long>()
         for ((groupKey, pkgs) in usageState.appGroups) {
@@ -872,12 +880,12 @@ class GuardCoordinator(
 
         val input = EvalInput(
             packageId = packageId,
-            category = category,
             nowUtcMs = nowUtcMs,
             serverSkewMs = serverSkewMs,
             timezoneOffsetMin = tzMin,
             packageUsedTodaySec = pkgUsedMs / 1000L,
-            categoryUsedTodaySec = catUsedMap.mapValues { it.value / 1000L },
+            packageUsedTodayMap = pkgUsedTodayMap,
+            packageUsedTodayMsMap = pkgUsedTodayMsMap,
             groupUsedTodaySec = groupUsedSec,
             globalUsedTodaySec = globalUsedMs / 1000L,
             continuousSessionSec = activeElapsedMs / 1000L,

@@ -384,10 +384,10 @@ func TestExpiredServerGrantNeverRevivedByVirtualTickOffset(t *testing.T) {
 	blockRule := protocol.PolicyRule{
 		ID:            "r_blk_1",
 		ModuleID:      eval.ModuleID,
-		RuleType:      eval.RuleTypeAppBlock,
+		RuleType:      eval.RuleTypeBlocklist,
 		SchemaVersion: 1,
 		Enabled:       true,
-		Priority:      10,
+		Priority:      100,
 		Payload:       json.RawMessage(`{"package_id":"com.exp.game","action":"hard_block"}`),
 	}
 

@@ -225,7 +225,7 @@ class GuardCoordinatorTest {
             rules = listOf(
                 PolicyRule(
                     id = "r_block",
-                    ruleType = RuleTypes.APP_BLOCK,
+                    ruleType = RuleTypes.BLOCKLIST,
                     moduleId = MODULE_ID_APP_USAGE,
                     payload = buildJsonObject {
                         put("package_id", "com.game.a")
@@ -283,7 +283,7 @@ class GuardCoordinatorTest {
             rules = listOf(
                 PolicyRule(
                     id = "r_soft",
-                    ruleType = RuleTypes.APP_BLOCK,
+                    ruleType = RuleTypes.BLOCKLIST,
                     moduleId = MODULE_ID_APP_USAGE,
                     payload = buildJsonObject {
                         put("package_id", "com.video.b")
@@ -390,7 +390,7 @@ class GuardCoordinatorTest {
             rules = listOf(
                 PolicyRule(
                     id = "r_block",
-                    ruleType = RuleTypes.APP_BLOCK,
+                    ruleType = RuleTypes.BLOCKLIST,
                     moduleId = MODULE_ID_APP_USAGE,
                     payload = buildJsonObject {
                         put("package_id", "com.game.a")
@@ -660,7 +660,7 @@ class GuardCoordinatorTest {
             rules = listOf(
                 PolicyRule(
                     id = "r_soft",
-                    ruleType = RuleTypes.APP_BLOCK,
+                    ruleType = RuleTypes.BLOCKLIST,
                     moduleId = MODULE_ID_APP_USAGE,
                     payload = buildJsonObject {
                         put("package_id", "com.video.b")
@@ -913,7 +913,7 @@ class GuardCoordinatorTest {
                 rules = listOf(
                     PolicyRule(
                         id = "r_group_v4",
-                        ruleType = RuleTypes.APP_BLOCK,
+                        ruleType = RuleTypes.BLOCKLIST,
                         moduleId = MODULE_ID_APP_USAGE,
                         payload = buildJsonObject {
                             put("app_group_id", "ag_1")
@@ -929,7 +929,7 @@ class GuardCoordinatorTest {
                 rules = listOf(
                     PolicyRule(
                         id = "r_group_v5",
-                        ruleType = RuleTypes.APP_BLOCK,
+                        ruleType = RuleTypes.BLOCKLIST,
                         moduleId = MODULE_ID_APP_USAGE,
                         payload = buildJsonObject {
                             put("app_group_id", "ag_1")
@@ -945,7 +945,7 @@ class GuardCoordinatorTest {
                 rules = listOf(
                     PolicyRule(
                         id = "r_group_v6",
-                        ruleType = RuleTypes.APP_BLOCK,
+                        ruleType = RuleTypes.BLOCKLIST,
                         moduleId = MODULE_ID_APP_USAGE,
                         payload = buildJsonObject {
                             put("app_group_id", "ag_1")
@@ -954,7 +954,7 @@ class GuardCoordinatorTest {
                     ),
                     PolicyRule(
                         id = "r_hard_v6",
-                        ruleType = RuleTypes.APP_BLOCK,
+                        ruleType = RuleTypes.BLOCKLIST,
                         moduleId = MODULE_ID_APP_USAGE,
                         payload = buildJsonObject {
                             put("package_id", "com.target.blocked")
@@ -975,7 +975,7 @@ class GuardCoordinatorTest {
                 policyHash = "sha256:v8",
                 rules = bundleV6.rules + PolicyRule(
                     id = "r_hard_v8",
-                    ruleType = RuleTypes.APP_BLOCK,
+                    ruleType = RuleTypes.BLOCKLIST,
                     moduleId = MODULE_ID_APP_USAGE,
                     payload = buildJsonObject {
                         put("package_id", "com.target.v8")
@@ -1377,7 +1377,7 @@ class GuardCoordinatorTest {
                     rules = listOf(
                         PolicyRule(
                             id = "r_hard_d2",
-                            ruleType = RuleTypes.APP_BLOCK,
+                            ruleType = RuleTypes.BLOCKLIST,
                             moduleId = MODULE_ID_APP_USAGE,
                             payload = buildJsonObject {
                                 put("package_id", "com.reconn.blocked")
@@ -1601,7 +1601,7 @@ class GuardCoordinatorTest {
                     rules = listOf(
                         PolicyRule(
                             id = "r_hard_it4_d2",
-                            ruleType = RuleTypes.APP_BLOCK,
+                            ruleType = RuleTypes.BLOCKLIST,
                             moduleId = MODULE_ID_APP_USAGE,
                             payload = buildJsonObject {
                                 put("package_id", "com.outage.blocked")
@@ -1727,7 +1727,7 @@ class GuardCoordinatorTest {
                 rules = listOf(
                     PolicyRule(
                         id = "r_hard_devA_v5",
-                        ruleType = RuleTypes.APP_BLOCK,
+                        ruleType = RuleTypes.BLOCKLIST,
                         moduleId = MODULE_ID_APP_USAGE,
                         payload = buildJsonObject {
                             put("package_id", "com.deva.blocked")
@@ -1743,7 +1743,7 @@ class GuardCoordinatorTest {
                 rules = listOf(
                     PolicyRule(
                         id = "r_grp_devA_v6",
-                        ruleType = RuleTypes.APP_BLOCK,
+                        ruleType = RuleTypes.BLOCKLIST,
                         moduleId = MODULE_ID_APP_USAGE,
                         payload = buildJsonObject {
                             put("app_group_id", "ag_A")
@@ -1752,7 +1752,7 @@ class GuardCoordinatorTest {
                     ),
                     PolicyRule(
                         id = "r_hard_devA_v6",
-                        ruleType = RuleTypes.APP_BLOCK,
+                        ruleType = RuleTypes.BLOCKLIST,
                         moduleId = MODULE_ID_APP_USAGE,
                         payload = buildJsonObject {
                             put("package_id", "com.deva.v6")
@@ -1768,7 +1768,7 @@ class GuardCoordinatorTest {
                 rules = listOf(
                     PolicyRule(
                         id = "r_hard_devA_v7",
-                        ruleType = RuleTypes.APP_BLOCK,
+                        ruleType = RuleTypes.BLOCKLIST,
                         moduleId = MODULE_ID_APP_USAGE,
                         payload = buildJsonObject {
                             put("package_id", "com.deva.v7")
@@ -1784,7 +1784,7 @@ class GuardCoordinatorTest {
                 rules = listOf(
                     PolicyRule(
                         id = "r_hard_devB_v1",
-                        ruleType = RuleTypes.APP_BLOCK,
+                        ruleType = RuleTypes.BLOCKLIST,
                         moduleId = MODULE_ID_APP_USAGE,
                         payload = buildJsonObject {
                             put("package_id", "com.devb.blocked")
@@ -2064,7 +2064,7 @@ class GuardCoordinatorTest {
                 rules = listOf(
                     PolicyRule(
                         id = "r_grp_r2_it5_b1",
-                        ruleType = RuleTypes.APP_BLOCK,
+                        ruleType = RuleTypes.BLOCKLIST,
                         moduleId = MODULE_ID_APP_USAGE,
                         payload = buildJsonObject {
                             put("app_group_id", "ag_games")
@@ -2341,7 +2341,7 @@ class GuardCoordinatorTest {
                     rules = listOf(
                         PolicyRule(
                             id = "r_hard_skew",
-                            ruleType = RuleTypes.APP_BLOCK,
+                            ruleType = RuleTypes.BLOCKLIST,
                             moduleId = MODULE_ID_APP_USAGE,
                             payload = buildJsonObject {
                                 put("package_id", "com.skew.blocked")
@@ -2530,7 +2530,7 @@ class GuardCoordinatorTest {
                     rules = listOf(
                         PolicyRule(
                             id = "r_hard_ext",
-                            ruleType = RuleTypes.APP_BLOCK,
+                            ruleType = RuleTypes.BLOCKLIST,
                             moduleId = MODULE_ID_APP_USAGE,
                             payload = buildJsonObject {
                                 put("package_id", "com.ext.blocked")
@@ -2692,7 +2692,7 @@ class GuardCoordinatorTest {
                     rules = listOf(
                         PolicyRule(
                             id = "r_hard_blocked_game",
-                            ruleType = RuleTypes.APP_BLOCK,
+                            ruleType = RuleTypes.BLOCKLIST,
                             moduleId = MODULE_ID_APP_USAGE,
                             payload = buildJsonObject {
                                 put("package_id", "com.blocked.game")
@@ -2707,7 +2707,7 @@ class GuardCoordinatorTest {
                     policyHash = "sha256:it7_resume_v3",
                     rules = bundleV2.rules + PolicyRule(
                         id = "r_hard_brandnew_v3",
-                        ruleType = RuleTypes.APP_BLOCK,
+                        ruleType = RuleTypes.BLOCKLIST,
                         moduleId = MODULE_ID_APP_USAGE,
                         payload = buildJsonObject {
                             put("package_id", "com.brandnew.blocked")
@@ -3057,7 +3057,7 @@ class GuardCoordinatorTest {
                     rules = listOf(
                         PolicyRule(
                             id = "r_split_grp",
-                            ruleType = RuleTypes.APP_BLOCK,
+                            ruleType = RuleTypes.BLOCKLIST,
                             moduleId = MODULE_ID_APP_USAGE,
                             payload = buildJsonObject {
                                 put("app_group_id", "ag_split")
@@ -4252,7 +4252,7 @@ class GuardCoordinatorTest {
                     id = "r_blk",
                     ruleId = "r_blk",
                     moduleId = MODULE_ID_APP_USAGE,
-                    ruleType = RuleTypes.APP_BLOCK,
+                    ruleType = RuleTypes.BLOCKLIST,
                     enabled = true,
                     payload = buildJsonObject {
                         put("package_id", "com.blocked.game")

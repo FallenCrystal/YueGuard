@@ -1,4 +1,4 @@
-"""Tier 1 — F10: App Usage Control Rules, 9-Tier Precedence & Offline Local Enforcement."""
+"""Tier 1 — F10: App Usage Control Rules, 7-Tier Precedence & Offline Local Enforcement."""
 
 from __future__ import annotations
 
@@ -147,7 +147,7 @@ def test_f10_schedule_block_overnight_window(
     admin_guardian: GuardianContext,
     agent_factory: Callable[..., AgentProcess],
 ) -> None:
-    """Overnight `schedule_block` (`start_time > end_time`) is accepted, blocks when active, and unlocks after `end_time`."""
+    """Overnight `blocklist` (`start_local_time > end_local_time`) is accepted, blocks when active, and unlocks after `end_local_time`."""
     agent, device_id = _spawn_paired_agent(
         admin_guardian,
         agent_factory,
@@ -155,11 +155,11 @@ def test_f10_schedule_block_overnight_window(
         device_name="OvernightSchedule-Agent",
     )
 
-    # First verify server accepts canonical overnight bedtime schedule 22:00-07:00.
+    # First verify server accepts canonical overnight bedtime blocklist 22:00-07:00.
     bedtime = admin_guardian.client.create_policy_rule(
         device_id,
         "app_usage",
-        "schedule_block",
+        "blocklist",
         {
             "package_id": "com.example.bedtime_literal",
             "start_local_time": "22:00",
@@ -168,7 +168,7 @@ def test_f10_schedule_block_overnight_window(
             "action": "HARD_BLOCK",
         },
     ).assert_status(201).json()
-    assert bedtime["rule"]["rule_type"] == "schedule_block"
+    assert bedtime["rule"]["rule_type"] == "blocklist"
 
     # Compute an overnight-wrapping window (`start_time > end_time`) active right now
     # in the local timezone shared by host & agent, and advance virtual time past `end_time`.
@@ -191,7 +191,7 @@ def test_f10_schedule_block_overnight_window(
     active_sched = admin_guardian.client.create_policy_rule(
         device_id,
         "app_usage",
-        "schedule_block",
+        "blocklist",
         {
             "package_id": "com.example.nightgame",
             "start_local_time": start_hhmm,
@@ -224,7 +224,7 @@ def test_f10_app_block_hard_and_soft_block_bypass_alert(
     admin_guardian: GuardianContext,
     agent_factory: Callable[..., AgentProcess],
 ) -> None:
-    """`app_block` enforces `HARD_BLOCK` and `SOFT_BLOCK`, and soft-block bypass alerts Guardian immediately."""
+    """`blocklist` enforces `HARD_BLOCK` and `SOFT_BLOCK`, and soft-block bypass alerts Guardian immediately."""
     agent, device_id = _spawn_paired_agent(
         admin_guardian,
         agent_factory,
@@ -235,13 +235,13 @@ def test_f10_app_block_hard_and_soft_block_bypass_alert(
     admin_guardian.client.create_policy_rule(
         device_id,
         "app_usage",
-        "app_block",
+        "blocklist",
         {"package_id": "com.example.hard", "action": "HARD_BLOCK"},
     ).assert_status(201)
     r_soft = admin_guardian.client.create_policy_rule(
         device_id,
         "app_usage",
-        "app_block",
+        "blocklist",
         {"package_id": "com.example.soft", "action": "SOFT_BLOCK"},
     ).assert_status(201).json()
     wait_agent_policy_version(agent, r_soft["policy_version"], timeout=6.0)
@@ -292,7 +292,7 @@ def test_f10_nine_tier_precedence_and_system_mandatory_whitelist(
     admin_guardian: GuardianContext,
     agent_factory: Callable[..., AgentProcess],
 ) -> None:
-    """Enforces 9-tier precedence: Mandatory Whitelist > Grant > Whitelist > App Block > Schedule > Quota > Default."""
+    """Enforces 7-tier precedence: Mandatory Whitelist > Grant > Allowlist/Blocklist > Daily Quota > Session Limit > Warn > Default."""
     agent, device_id = _spawn_paired_agent(
         admin_guardian,
         agent_factory,
@@ -305,11 +305,11 @@ def test_f10_nine_tier_precedence_and_system_mandatory_whitelist(
     active_start_hhmm = (now_local - timedelta(hours=1)).strftime("%H:%M")
     active_end_hhmm = (now_local + timedelta(hours=1)).strftime("%H:%M")
 
-    # Active schedule block (tier 5) covering whitelisted app
+    # Active scheduled blocklist (priority 100) covering allowlisted app
     admin_guardian.client.create_policy_rule(
         device_id,
         "app_usage",
-        "schedule_block",
+        "blocklist",
         {
             "package_id": "com.example.whitelisted",
             "start_local_time": active_start_hhmm,
@@ -317,26 +317,28 @@ def test_f10_nine_tier_precedence_and_system_mandatory_whitelist(
             "days_of_week": [1, 2, 3, 4, 5, 6, 7],
             "action": "HARD_BLOCK",
         },
+        priority=100,
     ).assert_status(201)
-    # Explicit whitelist (tier 3) MUST beat schedule_block (tier 5)
+    # Higher-priority allowlist (priority 200) MUST beat blocklist (priority 100)
     admin_guardian.client.create_policy_rule(
         device_id,
         "app_usage",
-        "whitelist",
+        "allowlist",
         {"package_id": "com.example.whitelisted"},
+        priority=200,
     ).assert_status(201)
-    # Hard app_block (tier 4) overridden by TemporaryGrant(override_hard_block=True) (tier 2)
+    # Hard blocklist overridden by TemporaryGrant(override_hard_block=True) (tier 2)
     admin_guardian.client.create_policy_rule(
         device_id,
         "app_usage",
-        "app_block",
+        "blocklist",
         {"package_id": "com.example.grant_override", "action": "HARD_BLOCK"},
     ).assert_status(201)
-    # Schedule block targeting mandatory system app (tier 1 MUST still ALLOW)
+    # Scheduled blocklist targeting mandatory system app (tier 1 MUST still ALLOW)
     admin_guardian.client.create_policy_rule(
         device_id,
         "app_usage",
-        "schedule_block",
+        "blocklist",
         {
             "package_id": "com.yueguard.android",
             "start_local_time": active_start_hhmm,
@@ -345,14 +347,13 @@ def test_f10_nine_tier_precedence_and_system_mandatory_whitelist(
             "action": "HARD_BLOCK",
         },
     ).assert_status(201)
-    # Exhaustible daily_quota (tier 6) overridden later by standard TemporaryGrant (tier 2)
+    # Exhaustible daily_quota (tier 4) overridden later by standard TemporaryGrant (tier 2)
     r_quota = admin_guardian.client.create_policy_rule(
         device_id,
         "app_usage",
         "daily_quota",
         {
             "package_id": "com.example.quota_grant",
-            "daily_limit_sec": 60,
             "weekday_limit_sec": 60,
             "weekend_limit_sec": 60,
             "warn_thresholds_sec": [15],
@@ -371,7 +372,7 @@ def test_f10_nine_tier_precedence_and_system_mandatory_whitelist(
         == "ALLOW"
     )
 
-    # Tier 3 > Tier 5: Explicit whitelist overrides active schedule_block
+    # Tier 3: Higher-priority allowlist overrides lower-priority blocklist
     assert (
         agent.control.app_switch(
             "com.example.whitelisted", display_name="Whitelisted", category="education"
@@ -381,7 +382,7 @@ def test_f10_nine_tier_precedence_and_system_mandatory_whitelist(
         == "ALLOW"
     )
 
-    # Tier 4: app_block currently blocks com.example.grant_override
+    # Tier 3: blocklist currently blocks com.example.grant_override
     assert (
         agent.control.app_switch(
             "com.example.grant_override", display_name="HardApp", category="games"
@@ -402,7 +403,7 @@ def test_f10_nine_tier_precedence_and_system_mandatory_whitelist(
     )
     assert agent.control.tick(65).assert_status(200).json()["decision"] == "HARD_BLOCK"
 
-    # Tier 2: Active TemporaryGrant overrides exhausted quota and (with override_hard_block=True) app_block
+    # Tier 2: Active TemporaryGrant overrides exhausted quota and (with override_hard_block=True) hard blocklist
     g1 = admin_guardian.client.create_grant(
         device_id,
         "app_usage",

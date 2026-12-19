@@ -77,7 +77,7 @@ type VerifyPINResponse struct {
 	Body              map[string]any
 }
 
-// AgentRuntime executes the complete Guarded runtime (NetworkGate, durable store, offline 9-tier enforcer,
+// AgentRuntime executes the complete Guarded runtime (NetworkGate, durable store, offline 7-tier enforcer,
 // single-timer quota scheduler, coalesced outbox, adaptive heartbeat, and SIGKILL recovery).
 type AgentRuntime struct {
 	cfg    Config
@@ -1017,13 +1017,15 @@ func (rt *AgentRuntime) resolveActiveAppCategoryLocked(pkg string) string {
 	return "other"
 }
 
-func (rt *AgentRuntime) evaluateCurrentLocked(pkg, category string) eval.EvalResult {
+func (rt *AgentRuntime) evaluateCurrentLocked(pkg, _ string) eval.EvalResult {
 	nowAligned := rt.alignedEvalNowLocked()
 	rt.maybeRollLocalMidnightLocked(nowAligned)
 
-	catSec := make(map[string]int64, len(rt.usage.DailyCategoryUsedMs))
-	for c, ms := range rt.usage.DailyCategoryUsedMs {
-		catSec[c] = ms / 1000
+	usedByPkg := make(map[string]int64, len(rt.usage.DailyAppUsedMs))
+	usedByPkgMs := make(map[string]int64, len(rt.usage.DailyAppUsedMs))
+	for p, ms := range rt.usage.DailyAppUsedMs {
+		usedByPkg[p] = ms / 1000
+		usedByPkgMs[p] = ms
 	}
 	grpSec := make(map[string]int64, len(rt.usage.AppGroups))
 	for gKey, pkgs := range rt.usage.AppGroups {
@@ -1044,19 +1046,19 @@ func (rt *AgentRuntime) evaluateCurrentLocked(pkg, category string) eval.EvalRes
 
 	bundle := rt.effectiveBundleLocked(nowAligned)
 	return eval.Evaluate(eval.EvalInput{
-		PackageID:            pkg,
-		Category:             category,
-		NowUTC:               nowAligned,
-		ServerSkewMs:         0, // serverTimeOffset already yields skew-immune UTC
-		TimezoneOffsetMin:    rt.usage.TimezoneOffsetMin,
-		PackageUsedTodaySec:  rt.usage.DailyAppUsedMs[pkg] / 1000,
-		CategoryUsedTodaySec: catSec,
-		GroupUsedTodaySec:    grpSec,
-		GlobalUsedTodaySec:   rt.usage.DailyGlobalUsedMs / 1000,
-		ContinuousSessionSec: contSec,
-		CooldownUntilByRule:  rt.usage.CooldownUntilByRule,
-		AppGroups:            rt.usage.AppGroups,
-		FiredWarnings:        rt.usage.FiredWarnThresholds,
+		PackageID:             pkg,
+		NowUTC:                nowAligned,
+		ServerSkewMs:          0, // serverTimeOffset already yields skew-immune UTC
+		TimezoneOffsetMin:     rt.usage.TimezoneOffsetMin,
+		PackageUsedTodaySec:   rt.usage.DailyAppUsedMs[pkg] / 1000,
+		UsedTodayByPackageSec: usedByPkg,
+		UsedTodayByPackageMs:  usedByPkgMs,
+		GroupUsedTodaySec:     grpSec,
+		GlobalUsedTodaySec:    rt.usage.DailyGlobalUsedMs / 1000,
+		ContinuousSessionSec:  contSec,
+		CooldownUntilByRule:   rt.usage.CooldownUntilByRule,
+		AppGroups:             rt.usage.AppGroups,
+		FiredWarnings:         rt.usage.FiredWarnThresholds,
 	}, bundle)
 }
 
@@ -1200,7 +1202,7 @@ func (rt *AgentRuntime) flushOutboxAsync(timeout time.Duration) {
 	_, _ = rt.FlushOutbox(ctx, false)
 }
 
-// HandleAppSwitch drives a foreground app transition through the 9-tier local enforcer.
+// HandleAppSwitch drives a foreground app transition through the 7-tier local enforcer.
 func (rt *AgentRuntime) HandleAppSwitch(ctx context.Context, ev AppSwitchEvent) (eval.EvalResult, error) {
 	if ev.AdvanceSec < 0 {
 		return eval.EvalResult{}, protocol.NewAPIError(http.StatusBadRequest, "INVALID_REQUEST", "advance_sec must be >= 0")
@@ -1234,7 +1236,7 @@ func (rt *AgentRuntime) HandleAppSwitch(ctx context.Context, ev AppSwitchEvent) 
 		rt.activeApp = ""
 		rt.activeAppCategory = ""
 		rt.stopQuotaTimerLocked()
-		res := eval.EvalResult{Decision: eval.DecisionAllow, Tier: 9, Reason: "idle", RemainingSec: -1}
+		res := eval.EvalResult{Decision: eval.DecisionAllow, Tier: 7, Reason: "idle", RemainingSec: -1}
 		rt.lastDecision = &res
 		_ = rt.store.SaveUsageState(rt.usage)
 		rt.mu.Unlock()
@@ -1318,7 +1320,7 @@ func (rt *AgentRuntime) HandleAppSwitch(ctx context.Context, ev AppSwitchEvent) 
 }
 
 // HandleTick advances virtualTickOffset (NOT reportedWallTime!), updates active session usage,
-// and re-evaluates local 9-tier rules deterministically.
+// and re-evaluates local 7-tier rules deterministically.
 func (rt *AgentRuntime) HandleTick(ctx context.Context, elapsedSec int64) (TickResult, error) {
 	if elapsedSec < 0 {
 		return TickResult{}, protocol.NewAPIError(http.StatusBadRequest, "INVALID_REQUEST", "elapsed_sec must be >= 0")

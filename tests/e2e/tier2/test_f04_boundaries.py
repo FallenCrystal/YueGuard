@@ -26,7 +26,7 @@ def test_f04_stale_if_match_and_expected_policy_version_409_without_mutation(
         admin_guardian.client.create_policy_rule(
             paired_device.device_id,
             "app_usage",
-            "app_block",
+            "blocklist",
             {"package_id": "com.example.game1", "action": "HARD_BLOCK"},
         )
         .assert_status(201)
@@ -38,7 +38,7 @@ def test_f04_stale_if_match_and_expected_policy_version_409_without_mutation(
 
     update_body = {
         "module_id": "app_usage",
-        "rule_type": "app_block",
+        "rule_type": "blocklist",
         "schema_version": 1,
         "enabled": True,
         "priority": 50,
@@ -49,14 +49,14 @@ def test_f04_stale_if_match_and_expected_policy_version_409_without_mutation(
     admin_guardian.client.create_policy_rule(
         paired_device.device_id,
         "app_usage",
-        "whitelist",
+        "allowlist",
         {"package_id": "com.example.safe1"},
         if_match=etag0,
     ).assert_error(409)
     admin_guardian.client.create_policy_rule(
         paired_device.device_id,
         "app_usage",
-        "whitelist",
+        "allowlist",
         {"package_id": "com.example.safe2"},
         expected_policy_version=v0,
     ).assert_error(409)
@@ -96,7 +96,7 @@ def test_f04_device_token_and_cross_group_cannot_mutate_policy_or_grants(
         admin_guardian.client.create_policy_rule(
             paired_device.device_id,
             "app_usage",
-            "app_block",
+            "blocklist",
             {"package_id": "com.example.locked", "action": "HARD_BLOCK"},
         )
         .assert_status(201)
@@ -121,7 +121,7 @@ def test_f04_device_token_and_cross_group_cannot_mutate_policy_or_grants(
 
     update_body = {
         "module_id": "app_usage",
-        "rule_type": "app_block",
+        "rule_type": "blocklist",
         "schema_version": 1,
         "enabled": False,
         "priority": 100,
@@ -132,7 +132,7 @@ def test_f04_device_token_and_cross_group_cannot_mutate_policy_or_grants(
     paired_device.client.create_policy_rule(
         paired_device.device_id,
         "app_usage",
-        "whitelist",
+        "allowlist",
         {"package_id": "com.example.bypass"},
     ).assert_error(403)
     paired_device.client.update_policy_rule(
@@ -159,7 +159,7 @@ def test_f04_device_token_and_cross_group_cannot_mutate_policy_or_grants(
     guardian_b.client.create_policy_rule(
         paired_device.device_id,
         "app_usage",
-        "whitelist",
+        "allowlist",
         {"package_id": "com.example.foreign"},
     ).assert_error(403)
     guardian_b.client.update_policy_rule(
@@ -210,7 +210,7 @@ def test_f04_invalid_rule_type_malformed_payload_and_malformed_json_400(
     admin_guardian.client.create_policy_rule(
         paired_device.device_id,
         "no_such_module",
-        "app_block",
+        "blocklist",
         {"package_id": "com.example.a", "action": "HARD_BLOCK"},
     ).assert_error((400, 404))
 
@@ -218,13 +218,13 @@ def test_f04_invalid_rule_type_malformed_payload_and_malformed_json_400(
     admin_guardian.client.create_policy_rule(
         paired_device.device_id,
         "app_usage",
-        "app_block",
+        "blocklist",
         {},
     ).assert_error(400)
     admin_guardian.client.create_policy_rule(
         paired_device.device_id,
         "app_usage",
-        "app_block",
+        "blocklist",
         {"package_id": "com.example.a", "action": "INVALID_ACTION"},
     ).assert_error(400)
 
@@ -266,7 +266,7 @@ def test_f04_nonexistent_rule_id_and_grant_id_return_404(
     """Unknown rule/grant/device IDs and double-delete of a removed rule return 404."""
     valid_body = {
         "module_id": "app_usage",
-        "rule_type": "app_block",
+        "rule_type": "blocklist",
         "schema_version": 1,
         "enabled": True,
         "priority": 100,
@@ -288,7 +288,7 @@ def test_f04_nonexistent_rule_id_and_grant_id_return_404(
         admin_guardian.client.create_policy_rule(
             paired_device.device_id,
             "app_usage",
-            "app_block",
+            "blocklist",
             {"package_id": "com.example.once", "action": "HARD_BLOCK"},
         )
         .assert_status(201)
@@ -312,7 +312,7 @@ def test_f04_concurrent_conflicting_updates_yield_exact_409_loser(
         admin_guardian.client.create_policy_rule(
             paired_device.device_id,
             "app_usage",
-            "app_block",
+            "blocklist",
             {"package_id": "com.example.race", "action": "SOFT_BLOCK"},
             priority=50,
         )
@@ -328,7 +328,7 @@ def test_f04_concurrent_conflicting_updates_yield_exact_409_loser(
 
     body_a = {
         "module_id": "app_usage",
-        "rule_type": "app_block",
+        "rule_type": "blocklist",
         "schema_version": 1,
         "enabled": True,
         "priority": 10,
@@ -336,7 +336,7 @@ def test_f04_concurrent_conflicting_updates_yield_exact_409_loser(
     }
     body_b = {
         "module_id": "app_usage",
-        "rule_type": "app_block",
+        "rule_type": "blocklist",
         "schema_version": 1,
         "enabled": True,
         "priority": 20,
@@ -418,7 +418,7 @@ def test_f04_if_none_match_etag_304_vs_mismatch_and_malformed_200(
     admin_guardian.client.create_policy_rule(
         paired_device.device_id,
         "app_usage",
-        "app_block",
+        "blocklist",
         {"package_id": "com.example.invalidation", "action": "HARD_BLOCK"},
     ).assert_status(201)
 

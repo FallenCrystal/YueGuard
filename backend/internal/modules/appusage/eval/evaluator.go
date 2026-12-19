@@ -12,7 +12,7 @@ import (
 	"github.com/fallencrystal/yueguard/internal/protocol"
 )
 
-// Decision is the enforcement outcome of the deterministic 9-tier app_usage evaluator.
+// Decision is the enforcement outcome of the deterministic app_usage evaluator.
 type Decision string
 
 const (
@@ -37,26 +37,26 @@ var DefaultSystemMandatoryWhitelist = []string{
 
 // EvalInput contains all deterministic inputs required to evaluate a foreground app locally or in server tests.
 type EvalInput struct {
-	PackageID            string
-	Category             string
-	NowUTC               time.Time
-	ServerSkewMs         int64                // clock_skew_ms = device_wall - server_time (from HELLO_ACK)
-	TimezoneOffsetMin    int                  // e.g., +480 for UTC+8, -300 for UTC-5
-	PackageUsedTodaySec  int64                // cumulative today usage for PackageID
-	CategoryUsedTodaySec map[string]int64     // cumulative today usage by category slug
-	GroupUsedTodaySec    map[string]int64     // cumulative today usage by app_group_id
-	GlobalUsedTodaySec   int64                // cumulative today usage across all apps
-	ContinuousSessionSec int64                // continuous foreground session seconds for PackageID
-	CooldownUntilByRule  map[string]time.Time // keyed by rule_id, compared against skew-adjusted UTC
-	AppGroups            map[string][]string  // app_group_id (or name) -> []package_id
-	FiredWarnings        map[string]bool      // key: "<rule_id>:<threshold_sec>"
-	SystemWhitelist      []string             // optional extra mandatory system packages
+	PackageID             string
+	NowUTC                time.Time
+	ServerSkewMs          int64                // clock_skew_ms = device_wall - server_time (from HELLO_ACK)
+	TimezoneOffsetMin     int                  // e.g., +480 for UTC+8, -300 for UTC-5
+	PackageUsedTodaySec   int64                // cumulative today usage for PackageID
+	UsedTodayByPackageSec map[string]int64     // cumulative today usage by package_id (for multi-app shared quotas)
+	UsedTodayByPackageMs  map[string]int64     // optional exact ms usage by package_id (avoids per-package truncation in shared quotas)
+	GroupUsedTodaySec     map[string]int64     // optional pre-aggregated today usage by app_group_id
+	GlobalUsedTodaySec    int64                // cumulative today usage across all apps
+	ContinuousSessionSec  int64                // continuous foreground session seconds for PackageID
+	CooldownUntilByRule   map[string]time.Time // keyed by rule_id, compared against skew-adjusted UTC
+	AppGroups             map[string][]string  // app_group_id (or name) -> []package_id
+	FiredWarnings         map[string]bool      // key: "<rule_id>:<threshold_sec>"
+	SystemWhitelist       []string             // optional extra mandatory system packages
 }
 
 // EvalResult is the deterministic outcome of Evaluate, including exact NextDeadlineSec for single-timer scheduling.
 type EvalResult struct {
 	Decision         Decision `json:"decision"`
-	Tier             int      `json:"tier"`                         // 1..9
+	Tier             int      `json:"tier"`                         // 1..7
 	RuleID           string   `json:"rule_id,omitempty"`
 	RuleType         string   `json:"rule_type,omitempty"`
 	GrantID          string   `json:"grant_id,omitempty"`
@@ -68,10 +68,29 @@ type EvalResult struct {
 	CooldownSec      int64    `json:"cooldown_sec,omitempty"`       // remaining cooldown seconds when blocked by session_limit
 }
 
+type accessCandidate struct {
+	isBlock      bool
+	bypassQuotas bool
+	decision     Decision
+	priority     int // higher = higher precedence
+	scope        int // higher = narrower (package/packages=3, app_group=2, global=1)
+	ruleID       string
+	ruleType     string
+	reason       string
+	endSec       int64
+}
+
+type inactiveAccessWindow struct {
+	isBlock      bool
+	bypassQuotas bool
+	priority     int
+	nextStartSec int64
+}
+
 type scoredCandidate struct {
 	result   EvalResult
-	scope    int // higher = narrower (package=4, app_group=3, category=2, global=1)
-	priority int // lower = higher precedence
+	scope    int // higher = narrower
+	priority int // higher = higher precedence
 	ruleID   string
 }
 
@@ -82,12 +101,18 @@ type warningSource struct {
 	thresholds []int64
 }
 
-// Evaluate runs the frozen 9-tier app_usage precedence algorithm deterministically with zero I/O.
+// Evaluate runs the deterministic 7-tier app_usage precedence algorithm with zero I/O:
+//   - Tier 1: System Mandatory Whitelist -> ALLOW
+//   - Tier 2: Active TemporaryGrant (overrides active HARD_BLOCK blocklist only if override_hard_block == true) -> ALLOW
+//   - Tier 3: Active Allowlist / Blocklist resolved by Priority (higher number wins; tie -> blocklist wins)
+//   - Tier 4: Active daily_quota rules (per_app or shared; ANY exhausted quota blocks!)
+//   - Tier 5: Active session_limit rules (continuous usage or active cooldown)
+//   - Tier 6: Warning thresholds crossed -> WARN
+//   - Tier 7: Default -> ALLOW
 func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 	pkg := strings.TrimSpace(input.PackageID)
-	cat := NormalizeCategory(input.Category)
 
-	// Recover skew-adjusted UTC using M1 clock_skew_ms = device_wall - server_time convention.
+	// Recover skew-adjusted UTC using clock_skew_ms = device_wall - server_time convention.
 	adjustedUTC := input.NowUTC.UTC().Add(-time.Duration(input.ServerSkewMs) * time.Millisecond)
 	loc := time.FixedZone("device", input.TimezoneOffsetMin*60)
 	localNow := adjustedUTC.In(loc)
@@ -106,19 +131,14 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 	// Merge optional app_groups from bundle.ExtensionConfigs["app_usage"] if present.
 	extGroups := extractExtensionAppGroups(bundle)
 
-	// Pre-parse enabled app_usage rules safely (ignoring malformed or future unknown rule types).
 	var (
-		whitelists []struct {
+		allowlists []struct {
 			rule   protocol.PolicyRule
-			parsed WhitelistRule
+			parsed AllowlistRule
 		}
-		appBlocks []struct {
+		blocklists []struct {
 			rule   protocol.PolicyRule
-			parsed AppBlockRule
-		}
-		schedules []struct {
-			rule   protocol.PolicyRule
-			parsed ScheduleBlockRule
+			parsed BlocklistRule
 		}
 		dailyQuotas []struct {
 			rule   protocol.PolicyRule
@@ -135,25 +155,18 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 			continue
 		}
 		switch r.RuleType {
-		case RuleTypeWhitelist:
-			if p, err := ParseWhitelist(r.Payload); err == nil {
-				whitelists = append(whitelists, struct {
+		case RuleTypeAllowlist:
+			if p, err := ParseAllowlist(r.Payload); err == nil {
+				allowlists = append(allowlists, struct {
 					rule   protocol.PolicyRule
-					parsed WhitelistRule
+					parsed AllowlistRule
 				}{r, p})
 			}
-		case RuleTypeAppBlock:
-			if p, err := ParseAppBlock(r.Payload); err == nil {
-				appBlocks = append(appBlocks, struct {
+		case RuleTypeBlocklist:
+			if p, err := ParseBlocklist(r.Payload); err == nil {
+				blocklists = append(blocklists, struct {
 					rule   protocol.PolicyRule
-					parsed AppBlockRule
-				}{r, p})
-			}
-		case RuleTypeScheduleBlock:
-			if p, err := ParseScheduleBlock(r.Payload); err == nil {
-				schedules = append(schedules, struct {
-					rule   protocol.PolicyRule
-					parsed ScheduleBlockRule
+					parsed BlocklistRule
 				}{r, p})
 			}
 		case RuleTypeDailyQuota:
@@ -173,45 +186,81 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 		}
 	}
 
-	// Pre-evaluate Tier 3 (explicit package whitelist) and Tier 4 (app_block) for Tier 2 grant interaction.
-	var whitelistWinner *protocol.PolicyRule
-	for i := range whitelists {
-		w := &whitelists[i]
-		if w.parsed.Target.Type == TargetPackage && w.parsed.Target.Value == pkg {
-			if whitelistWinner == nil || compareRuleOrder(w.rule, *whitelistWinner) < 0 {
-				r := w.rule
-				whitelistWinner = &r
-			}
-		}
-	}
+	// Pre-evaluate Tier 3 access rules (allowlist & blocklist) so Tier 2 TemporaryGrant knows
+	// whether an active winning HARD_BLOCK blocklist applies.
+	var (
+		activeAccess   []accessCandidate
+		inactiveAccess []inactiveAccessWindow
+	)
 
-	var appBlockCandidates []scoredCandidate
-	for _, b := range appBlocks {
-		if !matchesTarget(b.parsed.Target, pkg, cat, input.AppGroups, extGroups) {
+	for _, a := range allowlists {
+		if !matchesTarget(a.parsed.Target, pkg, input.AppGroups, extGroups) {
 			continue
 		}
-		reason := b.parsed.Reason
-		if reason == "" {
-			reason = "app_blocked"
+		active, endSec, nextStartSec := evaluateScheduleWindow(a.parsed.Schedule, a.parsed.DateRange, localNow)
+		if active {
+			reason := a.parsed.Label
+			if reason == "" {
+				reason = "allowlisted"
+			}
+			activeAccess = append(activeAccess, accessCandidate{
+				isBlock:      false,
+				bypassQuotas: a.parsed.BypassQuotas,
+				decision:     DecisionAllow,
+				priority:     a.rule.Priority,
+				scope:        targetScopeRank(a.parsed.Target.Type),
+				ruleID:       a.rule.CanonicalID(),
+				ruleType:     RuleTypeAllowlist,
+				reason:       reason,
+				endSec:       endSec,
+			})
+		} else if nextStartSec > 0 {
+			inactiveAccess = append(inactiveAccess, inactiveAccessWindow{
+				isBlock:      false,
+				bypassQuotas: a.parsed.BypassQuotas,
+				priority:     a.rule.Priority,
+				nextStartSec: nextStartSec,
+			})
 		}
-		appBlockCandidates = append(appBlockCandidates, scoredCandidate{
-			result: EvalResult{
-				Decision:        actionToDecision(b.parsed.Action),
-				Tier:            4,
-				RuleID:          b.rule.CanonicalID(),
-				RuleType:        RuleTypeAppBlock,
-				Reason:          reason,
-				RemainingSec:    0,
-				NextDeadlineSec: 0,
-			},
-			scope:    targetScopeRank(b.parsed.Target.Type),
-			priority: b.rule.Priority,
-			ruleID:   b.rule.CanonicalID(),
-		})
 	}
-	hasAppBlock := len(appBlockCandidates) > 0
 
-	// Tier 2 — Active TemporaryGrant (overrides app_block ONLY if override_hard_block == true) -> ALLOW
+	for _, b := range blocklists {
+		if !matchesTarget(b.parsed.Target, pkg, input.AppGroups, extGroups) {
+			continue
+		}
+		active, endSec, nextStartSec := evaluateScheduleWindow(b.parsed.Schedule, b.parsed.DateRange, localNow)
+		if active {
+			reason := b.parsed.Label
+			if reason == "" {
+				reason = "blocklisted"
+			}
+			activeAccess = append(activeAccess, accessCandidate{
+				isBlock:  true,
+				decision: actionToDecision(b.parsed.Action),
+				priority: b.rule.Priority,
+				scope:    targetScopeRank(b.parsed.Target.Type),
+				ruleID:   b.rule.CanonicalID(),
+				ruleType: RuleTypeBlocklist,
+				reason:   reason,
+				endSec:   endSec,
+			})
+		} else if nextStartSec > 0 {
+			inactiveAccess = append(inactiveAccess, inactiveAccessWindow{
+				isBlock:      true,
+				priority:     b.rule.Priority,
+				nextStartSec: nextStartSec,
+			})
+		}
+	}
+
+	var accessWinner *accessCandidate
+	if len(activeAccess) > 0 {
+		w := pickBestAccessCandidate(activeAccess)
+		accessWinner = &w
+	}
+	hasWinningHardBlock := accessWinner != nil && accessWinner.isBlock && accessWinner.decision == DecisionHardBlock
+
+	// Tier 2 — Active TemporaryGrant (overrides active HARD_BLOCK blocklist ONLY if override_hard_block == true) -> ALLOW
 	var bestOverrideGrant *protocol.TemporaryGrant
 	var bestAnyGrant *protocol.TemporaryGrant
 	for i := range bundle.ActiveGrants {
@@ -222,7 +271,7 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 		if !g.ExpiresAt.After(adjustedUTC) {
 			continue
 		}
-		if !grantMatches(g, pkg, cat, input.AppGroups, extGroups) {
+		if !grantMatches(g, pkg, input.AppGroups, extGroups) {
 			continue
 		}
 		if g.OverrideHardBlock {
@@ -248,7 +297,7 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 			NextDeadlineSec: rem,
 		}
 	}
-	if bestAnyGrant != nil && (!hasAppBlock || whitelistWinner != nil) {
+	if bestAnyGrant != nil && !hasWinningHardBlock {
 		rem := ceilSeconds(bestAnyGrant.ExpiresAt.Sub(adjustedUTC))
 		return EvalResult{
 			Decision:        DecisionAllow,
@@ -258,24 +307,6 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 			RemainingSec:    rem,
 			NextDeadlineSec: rem,
 		}
-	}
-
-	// Tier 3 — Explicit package whitelist -> ALLOW
-	if whitelistWinner != nil {
-		return EvalResult{
-			Decision:        DecisionAllow,
-			Tier:            3,
-			RuleID:          whitelistWinner.CanonicalID(),
-			RuleType:        RuleTypeWhitelist,
-			Reason:          "package_whitelisted",
-			RemainingSec:    -1,
-			NextDeadlineSec: 0,
-		}
-	}
-
-	// Tier 4 — app_block -> HARD_BLOCK / SOFT_BLOCK
-	if hasAppBlock {
-		return pickBestCandidate(appBlockCandidates).result
 	}
 
 	var (
@@ -301,48 +332,63 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 		}
 	}
 
-	// Tier 5 — Active schedule_block (with overnight wrap & ISO weekday carryover)
-	nowMin := localNow.Hour()*60 + localNow.Minute()
-	secOfDay := int64(localNow.Hour()*3600 + localNow.Minute()*60 + localNow.Second())
+	// Tier 3 — Winning Allowlist / Blocklist (higher priority wins; tie -> blocklist wins)
+	if accessWinner != nil {
+		if accessWinner.isBlock {
+			blockDeadline := accessWinner.endSec
+			for _, inact := range inactiveAccess {
+				if !inact.isBlock && inact.priority > accessWinner.priority {
+					if blockDeadline == 0 || inact.nextStartSec < blockDeadline {
+						blockDeadline = inact.nextStartSec
+					}
+				}
+			}
+			return EvalResult{
+				Decision:        accessWinner.decision,
+				Tier:            3,
+				RuleID:          accessWinner.ruleID,
+				RuleType:        RuleTypeBlocklist,
+				Reason:          accessWinner.reason,
+				RemainingSec:    0,
+				NextDeadlineSec: blockDeadline,
+			}
+		}
+
+		// Winning allowlist! Compute when it ends or when a >= priority blocklist starts.
+		allowDeadline := accessWinner.endSec
+		for _, inact := range inactiveAccess {
+			if inact.isBlock && inact.priority >= accessWinner.priority {
+				if allowDeadline == 0 || inact.nextStartSec < allowDeadline {
+					allowDeadline = inact.nextStartSec
+				}
+			}
+		}
+		if accessWinner.bypassQuotas {
+			return EvalResult{
+				Decision:        DecisionAllow,
+				Tier:            3,
+				RuleID:          accessWinner.ruleID,
+				RuleType:        RuleTypeAllowlist,
+				Reason:          accessWinner.reason,
+				RemainingSec:    -1,
+				NextDeadlineSec: allowDeadline,
+			}
+		}
+		// Allowlist overrides lower-priority blocklists, then continues to Tier 4/5 quotas.
+		foldDeadline(allowDeadline)
+	} else {
+		// No active access rule: fold next start of any upcoming blocklist.
+		for _, inact := range inactiveAccess {
+			if inact.isBlock {
+				foldDeadline(inact.nextStartSec)
+			}
+		}
+	}
+
+	// Tier 4 — Active daily_quota rules (per_app or shared; ANY exhausted quota blocks!)
+	todayDate := localNow.Format("2006-01-02")
 	todayISO := isoWeekday(localNow.Weekday())
-	prevISO := prevISOWeekday(todayISO)
-
-	var activeSchedules []scoredCandidate
-	for _, s := range schedules {
-		if !matchesTarget(s.parsed.Target, pkg, cat, input.AppGroups, extGroups) {
-			continue
-		}
-		active, endSec := isScheduleActive(s.parsed, todayISO, prevISO, nowMin, secOfDay)
-		if active {
-			reason := s.parsed.Label
-			if reason == "" {
-				reason = "schedule_blocked"
-			}
-			activeSchedules = append(activeSchedules, scoredCandidate{
-				result: EvalResult{
-					Decision:        actionToDecision(s.parsed.Action),
-					Tier:            5,
-					RuleID:          s.rule.CanonicalID(),
-					RuleType:        RuleTypeScheduleBlock,
-					Reason:          reason,
-					RemainingSec:    0,
-					NextDeadlineSec: endSec,
-				},
-				scope:    targetScopeRank(s.parsed.Target.Type),
-				priority: s.rule.Priority,
-				ruleID:   s.rule.CanonicalID(),
-			})
-		} else {
-			if nextStart := secondsUntilNextScheduleStart(todayISO, secOfDay, s.parsed.DaysOfWeek, s.parsed.StartMin); nextStart > 0 {
-				foldDeadline(nextStart)
-			}
-		}
-	}
-	if len(activeSchedules) > 0 {
-		return pickBestCandidate(activeSchedules).result
-	}
-
-	// Tier 6 — daily_quota exhausted (weekday vs weekend)
+	secOfDay := int64(localNow.Hour()*3600 + localNow.Minute()*60 + localNow.Second())
 	isWeekend := localNow.Weekday() == time.Saturday || localNow.Weekday() == time.Sunday
 	secUntilMidnight := int64(86400) - secOfDay
 	if secUntilMidnight < 1 {
@@ -350,19 +396,26 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 	}
 
 	var (
-		tier6Blocks    []scoredCandidate
-		tier6Warns     []scoredCandidate
+		tier4Blocks    []scoredCandidate
+		tier4Warns     []scoredCandidate
 		warningSources []warningSource
 	)
 	for _, dq := range dailyQuotas {
-		if !matchesTarget(dq.parsed.Target, pkg, cat, input.AppGroups, extGroups) {
+		if !matchesTarget(dq.parsed.Target, pkg, input.AppGroups, extGroups) {
 			continue
 		}
+		if !isDateAndWeekdayActive(dq.parsed.DateRange, dq.parsed.DaysOfWeek, todayDate, todayISO) {
+			if nextSec := secondsUntilNextDayActive(dq.parsed.DateRange, dq.parsed.DaysOfWeek, localNow); nextSec > 0 {
+				foldDeadline(nextSec)
+			}
+			continue
+		}
+
 		limitSec := dq.parsed.WeekdayLimitSec
 		if isWeekend {
 			limitSec = dq.parsed.WeekendLimitSec
 		}
-		usedSec := resolveUsedTodaySec(dq.parsed.Target, cat, input)
+		usedSec := resolveUsedTodaySec(dq.parsed.Target, dq.parsed.QuotaMode, pkg, input, extGroups)
 		remSec := limitSec - usedSec
 		ruleID := dq.rule.CanonicalID()
 
@@ -371,7 +424,7 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 			cand := scoredCandidate{
 				result: EvalResult{
 					Decision:        dec,
-					Tier:            6,
+					Tier:            4,
 					RuleID:          ruleID,
 					RuleType:        RuleTypeDailyQuota,
 					Reason:          "daily_quota_exhausted",
@@ -383,9 +436,9 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 				ruleID:   ruleID,
 			}
 			if dec == DecisionWarn {
-				tier6Warns = append(tier6Warns, cand)
+				tier4Warns = append(tier4Warns, cand)
 			} else {
-				tier6Blocks = append(tier6Blocks, cand)
+				tier4Blocks = append(tier4Blocks, cand)
 			}
 		} else {
 			foldRemaining(remSec)
@@ -405,19 +458,34 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 			}
 		}
 	}
-	if len(tier6Blocks) > 0 {
-		return pickBestCandidate(tier6Blocks).result
+	if len(tier4Blocks) > 0 {
+		res := pickBestCandidate(tier4Blocks).result
+		for _, inact := range inactiveAccess {
+			if !inact.isBlock && inact.bypassQuotas && (accessWinner == nil || inact.priority > accessWinner.priority) {
+				if res.NextDeadlineSec == 0 || inact.nextStartSec < res.NextDeadlineSec {
+					res.NextDeadlineSec = inact.nextStartSec
+				}
+			}
+		}
+		return res
 	}
 
-	// Tier 7 — session_limit exhausted (continuous usage OR active cooldown)
+	// Tier 5 — Active session_limit rules (continuous usage OR active cooldown)
 	var (
-		tier7Blocks []scoredCandidate
-		tier7Warns  []scoredCandidate
+		tier5Blocks []scoredCandidate
+		tier5Warns  []scoredCandidate
 	)
 	for _, sl := range sessionLimits {
-		if !matchesTarget(sl.parsed.Target, pkg, cat, input.AppGroups, extGroups) {
+		if !matchesTarget(sl.parsed.Target, pkg, input.AppGroups, extGroups) {
 			continue
 		}
+		if !isDateAndWeekdayActive(sl.parsed.DateRange, sl.parsed.DaysOfWeek, todayDate, todayISO) {
+			if nextSec := secondsUntilNextDayActive(sl.parsed.DateRange, sl.parsed.DaysOfWeek, localNow); nextSec > 0 {
+				foldDeadline(nextSec)
+			}
+			continue
+		}
+
 		ruleID := sl.rule.CanonicalID()
 		dec := actionToDecision(sl.parsed.Action)
 
@@ -427,7 +495,7 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 			cand := scoredCandidate{
 				result: EvalResult{
 					Decision:        dec,
-					Tier:            7,
+					Tier:            5,
 					RuleID:          ruleID,
 					RuleType:        RuleTypeSessionLimit,
 					Reason:          "session_cooldown",
@@ -440,9 +508,9 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 				ruleID:   ruleID,
 			}
 			if dec == DecisionWarn {
-				tier7Warns = append(tier7Warns, cand)
+				tier5Warns = append(tier5Warns, cand)
 			} else {
-				tier7Blocks = append(tier7Blocks, cand)
+				tier5Blocks = append(tier5Blocks, cand)
 			}
 			continue
 		}
@@ -452,7 +520,7 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 			cand := scoredCandidate{
 				result: EvalResult{
 					Decision:        dec,
-					Tier:            7,
+					Tier:            5,
 					RuleID:          ruleID,
 					RuleType:        RuleTypeSessionLimit,
 					Reason:          "session_limit_exhausted",
@@ -465,9 +533,9 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 				ruleID:   ruleID,
 			}
 			if dec == DecisionWarn {
-				tier7Warns = append(tier7Warns, cand)
+				tier5Warns = append(tier5Warns, cand)
 			} else {
-				tier7Blocks = append(tier7Blocks, cand)
+				tier5Blocks = append(tier5Blocks, cand)
 			}
 		} else {
 			foldRemaining(remSec)
@@ -487,32 +555,40 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 			}
 		}
 	}
-	if len(tier7Blocks) > 0 {
-		return pickBestCandidate(tier7Blocks).result
+	if len(tier5Blocks) > 0 {
+		res := pickBestCandidate(tier5Blocks).result
+		for _, inact := range inactiveAccess {
+			if !inact.isBlock && inact.bypassQuotas && (accessWinner == nil || inact.priority > accessWinner.priority) {
+				if res.NextDeadlineSec == 0 || inact.nextStartSec < res.NextDeadlineSec {
+					res.NextDeadlineSec = inact.nextStartSec
+				}
+			}
+		}
+		return res
 	}
-	if len(tier6Warns) > 0 {
-		res := pickBestCandidate(tier6Warns).result
+	if len(tier4Warns) > 0 {
+		res := pickBestCandidate(tier4Warns).result
 		if minNextDeadlineSec > 0 && (res.NextDeadlineSec == 0 || minNextDeadlineSec < res.NextDeadlineSec) {
 			res.NextDeadlineSec = minNextDeadlineSec
 		}
 		return res
 	}
-	if len(tier7Warns) > 0 {
-		res := pickBestCandidate(tier7Warns).result
+	if len(tier5Warns) > 0 {
+		res := pickBestCandidate(tier5Warns).result
 		if minNextDeadlineSec > 0 && (res.NextDeadlineSec == 0 || minNextDeadlineSec < res.NextDeadlineSec) {
 			res.NextDeadlineSec = minNextDeadlineSec
 		}
 		return res
 	}
 
-	// Tier 8 — Warning threshold crossed (fired once per threshold per day/session) -> WARN
+	// Tier 6 — Warning threshold crossed (fired once per threshold per day/session) -> WARN
 	var (
-		hasWarn       bool
-		bestWarn      int64
-		bestWarnRem   int64
-		bestWarnID    string
-		bestWarnType  string
-		bestWarnKey   string
+		hasWarn      bool
+		bestWarn     int64
+		bestWarnRem  int64
+		bestWarnID   string
+		bestWarnType string
+		bestWarnKey  string
 	)
 	for _, ws := range warningSources {
 		thresholds := make([]int64, len(ws.thresholds))
@@ -524,8 +600,6 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 			}
 			key := FormatWarnKey(ws.ruleID, w)
 			if input.FiredWarnings[key] {
-				// Tightest crossed threshold already fired; any larger threshold (> w)
-				// is strictly looser and already superseded, so stop checking this rule.
 				break
 			}
 			if !hasWarn ||
@@ -539,7 +613,7 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 				bestWarnType = ws.ruleType
 				bestWarnKey = key
 			}
-			break // smallest crossed unfired threshold for this rule
+			break
 		}
 	}
 
@@ -551,7 +625,7 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 	if hasWarn {
 		return EvalResult{
 			Decision:         DecisionWarn,
-			Tier:             8,
+			Tier:             6,
 			RuleID:           bestWarnID,
 			RuleType:         bestWarnType,
 			Reason:           "quota_warning",
@@ -562,10 +636,10 @@ func Evaluate(input EvalInput, bundle protocol.PolicyBundle) EvalResult {
 		}
 	}
 
-	// Tier 9 — Default -> ALLOW
+	// Tier 7 — Default -> ALLOW
 	return EvalResult{
 		Decision:        DecisionAllow,
-		Tier:            9,
+		Tier:            7,
 		Reason:          "allowed",
 		RemainingSec:    outRem,
 		NextDeadlineSec: minNextDeadlineSec,
@@ -629,11 +703,9 @@ func decisionRank(d Decision) int {
 
 func targetScopeRank(t TargetType) int {
 	switch t {
-	case TargetPackage:
-		return 4
-	case TargetAppGroup:
+	case TargetPackage, TargetPackages:
 		return 3
-	case TargetCategory:
+	case TargetAppGroup:
 		return 2
 	case TargetGlobal:
 		return 1
@@ -642,20 +714,36 @@ func targetScopeRank(t TargetType) int {
 	}
 }
 
-func compareRuleOrder(a, b protocol.PolicyRule) int {
-	if a.Priority != b.Priority {
-		if a.Priority < b.Priority {
-			return -1
+func pickBestAccessCandidate(cands []accessCandidate) accessCandidate {
+	best := cands[0]
+	for i := 1; i < len(cands); i++ {
+		if isBetterAccessCandidate(cands[i], best) {
+			best = cands[i]
 		}
-		return 1
 	}
-	if a.CanonicalID() < b.CanonicalID() {
-		return -1
+	return best
+}
+
+// Higher priority number wins strictly; on equal priority, blocklist wins over allowlist
+// (so allowlist overrides blocklist iff allowlist.priority > blocklist.priority).
+func isBetterAccessCandidate(a, b accessCandidate) bool {
+	if a.priority != b.priority {
+		return a.priority > b.priority
 	}
-	if a.CanonicalID() > b.CanonicalID() {
-		return 1
+	if a.isBlock != b.isBlock {
+		return a.isBlock
 	}
-	return 0
+	if a.isBlock {
+		if da, db := decisionRank(a.decision), decisionRank(b.decision); da != db {
+			return da > db
+		}
+	} else if a.bypassQuotas != b.bypassQuotas {
+		return a.bypassQuotas
+	}
+	if a.scope != b.scope {
+		return a.scope > b.scope
+	}
+	return a.ruleID < b.ruleID
 }
 
 func pickBestCandidate(cands []scoredCandidate) scoredCandidate {
@@ -673,11 +761,11 @@ func isBetterCandidate(a, b scoredCandidate) bool {
 	if da, db := decisionRank(a.result.Decision), decisionRank(b.result.Decision); da != db {
 		return da > db
 	}
+	if a.priority != b.priority {
+		return a.priority > b.priority
+	}
 	if a.scope != b.scope {
 		return a.scope > b.scope
-	}
-	if a.priority != b.priority {
-		return a.priority < b.priority
 	}
 	return a.ruleID < b.ruleID
 }
@@ -696,19 +784,27 @@ func extractExtensionAppGroups(bundle protocol.PolicyBundle) map[string][]string
 	return cfg.AppGroups
 }
 
-// MatchesTarget reports whether a RuleTarget matches a package/category given known appGroups.
-func MatchesTarget(target RuleTarget, pkg, category string, appGroups map[string][]string) bool {
-	return matchesTarget(target, pkg, NormalizeCategory(category), appGroups, nil)
+// MatchesTarget reports whether a RuleTarget matches a package given known appGroups.
+func MatchesTarget(target RuleTarget, pkg string, appGroups map[string][]string) bool {
+	return matchesTarget(target, pkg, appGroups, nil)
 }
 
-func matchesTarget(target RuleTarget, pkg, cat string, appGroups map[string][]string, extGroups map[string][]string) bool {
+func matchesTarget(target RuleTarget, pkg string, appGroups map[string][]string, extGroups map[string][]string) bool {
 	switch target.Type {
 	case TargetGlobal:
 		return true
 	case TargetPackage:
 		return pkg != "" && target.Value == pkg
-	case TargetCategory:
-		return cat != "" && target.Value == cat
+	case TargetPackages:
+		if pkg == "" {
+			return false
+		}
+		for _, p := range target.Packages {
+			if p == pkg {
+				return true
+			}
+		}
+		return false
 	case TargetAppGroup:
 		if pkg == "" {
 			return false
@@ -738,7 +834,7 @@ func matchesTarget(target RuleTarget, pkg, cat string, appGroups map[string][]st
 	}
 }
 
-func grantMatches(g protocol.TemporaryGrant, pkg, cat string, appGroups, extGroups map[string][]string) bool {
+func grantMatches(g protocol.TemporaryGrant, pkg string, appGroups, extGroups map[string][]string) bool {
 	trimmed := bytes.TrimSpace(g.Payload)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return true
@@ -747,34 +843,45 @@ func grantMatches(g protocol.TemporaryGrant, pkg, cat string, appGroups, extGrou
 	if err := json.Unmarshal(trimmed, &rawObj); err != nil {
 		return false
 	}
+	if rawCat, hasCat := rawObj["category"]; hasCat && !isJSONNull(rawCat) {
+		return false
+	}
 	if tRaw, hasTarget := rawObj["target"]; hasTarget && !isJSONNull(tRaw) {
 		target, err := parseRuleTargetFromMap(rawObj)
 		if err != nil {
 			return false
 		}
-		return matchesTarget(target, pkg, cat, appGroups, extGroups)
+		return matchesTarget(target, pkg, appGroups, extGroups)
 	}
 	if ttRaw, hasTargetType := rawObj["target_type"]; hasTargetType && !isJSONNull(ttRaw) {
 		target, err := parseRuleTargetFromMap(rawObj)
 		if err != nil {
 			return false
 		}
-		return matchesTarget(target, pkg, cat, appGroups, extGroups)
+		return matchesTarget(target, pkg, appGroups, extGroups)
 	}
 
+	rawTV, hasTV := rawObj["target_value"]
+	rawTID, hasTID := rawObj["target_id"]
+	if (hasTV && !isJSONNull(rawTV)) || (hasTID && !isJSONNull(rawTID)) {
+		return false
+	}
+
+	rawPkgsKey, hasPackagesKey := rawObj["packages"]
+	hasNonNullPackagesKey := hasPackagesKey && !isJSONNull(rawPkgsKey)
+
 	var p struct {
-		PackageID  string `json:"package_id"`
-		AppGroupID string `json:"app_group_id"`
-		Category   string `json:"category"`
+		PackageID  string   `json:"package_id"`
+		Packages   []string `json:"packages"`
+		AppGroupID string   `json:"app_group_id"`
 	}
 	if err := json.Unmarshal(trimmed, &p); err != nil {
 		return false
 	}
 	pPkg := strings.TrimSpace(p.PackageID)
 	pGrp := strings.TrimSpace(p.AppGroupID)
-	pCat := NormalizeCategory(p.Category)
 
-	if pPkg == "" && pGrp == "" && pCat == "" {
+	if pPkg == "" && pGrp == "" && !hasNonNullPackagesKey {
 		return true
 	}
 	if pPkg == "*" {
@@ -784,37 +891,200 @@ func grantMatches(g protocol.TemporaryGrant, pkg, cat string, appGroups, extGrou
 		return pPkg == pkg
 	}
 	if pGrp != "" {
-		return matchesTarget(RuleTarget{Type: TargetAppGroup, Value: pGrp}, pkg, cat, appGroups, extGroups)
+		return matchesTarget(RuleTarget{Type: TargetAppGroup, Value: pGrp, Packages: p.Packages}, pkg, appGroups, extGroups)
 	}
-	if pCat != "" {
-		return cat != "" && pCat == cat
+	if hasNonNullPackagesKey {
+		for _, item := range p.Packages {
+			trimmedItem := strings.TrimSpace(item)
+			if trimmedItem != "" && trimmedItem == pkg {
+				return true
+			}
+		}
+		return false
 	}
 	return false
 }
 
-func resolveUsedTodaySec(target RuleTarget, cat string, input EvalInput) int64 {
+func resolveUsedTodaySec(target RuleTarget, quotaMode QuotaMode, pkg string, input EvalInput, extGroups map[string][]string) int64 {
+	pkgUsed := input.PackageUsedTodaySec
+	if v, ok := input.UsedTodayByPackageSec[pkg]; ok && v > pkgUsed {
+		pkgUsed = v
+	}
+	hasMs := len(input.UsedTodayByPackageMs) > 0
+	pkgUsedMs := pkgUsed * 1000
+	if hasMs {
+		if v, ok := input.UsedTodayByPackageMs[pkg]; ok && v > pkgUsedMs {
+			pkgUsedMs = v
+		}
+	}
+	memberMs := func(p string) int64 {
+		ms := input.UsedTodayByPackageSec[p] * 1000
+		if hasMs {
+			if v, ok := input.UsedTodayByPackageMs[p]; ok && v > ms {
+				ms = v
+			}
+		}
+		return ms
+	}
+
+	if quotaMode == QuotaModePerApp || target.Type == TargetPackage {
+		if hasMs {
+			if sec := pkgUsedMs / 1000; sec > pkgUsed {
+				return sec
+			}
+		}
+		return pkgUsed
+	}
+
 	switch target.Type {
-	case TargetPackage:
-		return input.PackageUsedTodaySec
-	case TargetCategory:
-		v := input.CategoryUsedTodaySec[target.Value]
-		if cat == target.Value && input.PackageUsedTodaySec > v {
-			return input.PackageUsedTodaySec
+	case TargetPackages:
+		seen := make(map[string]struct{}, len(target.Packages)+1)
+		if hasMs {
+			var sumMs int64
+			for _, p := range target.Packages {
+				if _, dup := seen[p]; dup {
+					continue
+				}
+				seen[p] = struct{}{}
+				if p == pkg {
+					sumMs += pkgUsedMs
+				} else {
+					sumMs += memberMs(p)
+				}
+			}
+			if _, ok := seen[pkg]; !ok && pkg != "" {
+				sumMs += pkgUsedMs
+			}
+			return sumMs / 1000
 		}
-		return v
+		var sum int64
+		for _, p := range target.Packages {
+			if _, dup := seen[p]; dup {
+				continue
+			}
+			seen[p] = struct{}{}
+			if p == pkg {
+				sum += pkgUsed
+			} else {
+				sum += input.UsedTodayByPackageSec[p]
+			}
+		}
+		if _, ok := seen[pkg]; !ok && pkg != "" {
+			sum += pkgUsed
+		}
+		return sum
+
 	case TargetAppGroup:
+		seen := make(map[string]struct{})
+		var sum int64
+		if hasMs {
+			var sumMs int64
+			addListMs := func(pkgs []string) {
+				for _, p := range pkgs {
+					if _, dup := seen[p]; dup {
+						continue
+					}
+					seen[p] = struct{}{}
+					if p == pkg {
+						sumMs += pkgUsedMs
+					} else {
+						sumMs += memberMs(p)
+					}
+				}
+			}
+			addListMs(input.AppGroups[target.Value])
+			addListMs(target.Packages)
+			addListMs(extGroups[target.Value])
+			if _, ok := seen[pkg]; !ok && pkg != "" {
+				sumMs += pkgUsedMs
+			}
+			sum = sumMs / 1000
+		} else {
+			addList := func(pkgs []string) {
+				for _, p := range pkgs {
+					if _, dup := seen[p]; dup {
+						continue
+					}
+					seen[p] = struct{}{}
+					if p == pkg {
+						sum += pkgUsed
+					} else {
+						sum += input.UsedTodayByPackageSec[p]
+					}
+				}
+			}
+			addList(input.AppGroups[target.Value])
+			addList(target.Packages)
+			addList(extGroups[target.Value])
+			if _, ok := seen[pkg]; !ok && pkg != "" {
+				sum += pkgUsed
+			}
+		}
 		v := input.GroupUsedTodaySec[target.Value]
-		if input.PackageUsedTodaySec > v {
-			return input.PackageUsedTodaySec
+		if sum > v {
+			v = sum
+		}
+		if pkgUsed > v {
+			v = pkgUsed
 		}
 		return v
+
 	case TargetGlobal:
-		if input.PackageUsedTodaySec > input.GlobalUsedTodaySec {
-			return input.PackageUsedTodaySec
+		var sum int64
+		if hasMs {
+			var sumMs int64
+			seenPkg := make(map[string]struct{}, len(input.UsedTodayByPackageMs)+len(input.UsedTodayByPackageSec)+1)
+			for p := range input.UsedTodayByPackageMs {
+				if _, dup := seenPkg[p]; dup {
+					continue
+				}
+				seenPkg[p] = struct{}{}
+				if p == pkg {
+					sumMs += pkgUsedMs
+				} else {
+					sumMs += memberMs(p)
+				}
+			}
+			for p := range input.UsedTodayByPackageSec {
+				if _, dup := seenPkg[p]; dup {
+					continue
+				}
+				seenPkg[p] = struct{}{}
+				if p == pkg {
+					sumMs += pkgUsedMs
+				} else {
+					sumMs += memberMs(p)
+				}
+			}
+			if _, ok := seenPkg[pkg]; !ok && pkg != "" {
+				sumMs += pkgUsedMs
+			}
+			sum = sumMs / 1000
+		} else {
+			seenPkg := false
+			for p, sec := range input.UsedTodayByPackageSec {
+				if p == pkg {
+					sum += pkgUsed
+					seenPkg = true
+				} else {
+					sum += sec
+				}
+			}
+			if !seenPkg && pkg != "" {
+				sum += pkgUsed
+			}
 		}
-		return input.GlobalUsedTodaySec
+		v := input.GlobalUsedTodaySec
+		if sum > v {
+			v = sum
+		}
+		if pkgUsed > v {
+			v = pkgUsed
+		}
+		return v
+
 	default:
-		return input.PackageUsedTodaySec
+		return pkgUsed
 	}
 }
 
@@ -838,45 +1108,168 @@ func containsInt(s []int, target int) bool {
 	return false
 }
 
-func isScheduleActive(rule ScheduleBlockRule, todayISO, prevISO, nowMin int, secOfDay int64) (bool, int64) {
-	if rule.StartMin < rule.EndMin {
-		if containsInt(rule.DaysOfWeek, todayISO) && nowMin >= rule.StartMin && nowMin < rule.EndMin {
-			rem := int64(rule.EndMin)*60 - secOfDay
+func isDateAndWeekdayActive(dr EffectiveDateRange, days []int, localDate string, todayISO int) bool {
+	return dr.ContainsDate(localDate) && containsInt(days, todayISO)
+}
+
+// evaluateScheduleWindow returns (activeNow, endSecIfActive, nextStartSecIfInactive)
+// combining EffectiveDateRange, ISO DaysOfWeek, and optional HH:MM TimeWindow (incl. overnight wrap).
+func evaluateScheduleWindow(sched TimeWindow, dr EffectiveDateRange, localNow time.Time) (bool, int64, int64) {
+	todayDate := localNow.Format("2006-01-02")
+	prevDate := localNow.AddDate(0, 0, -1).Format("2006-01-02")
+	todayISO := isoWeekday(localNow.Weekday())
+	prevISO := prevISOWeekday(todayISO)
+	nowMin := localNow.Hour()*60 + localNow.Minute()
+	secOfDay := int64(localNow.Hour()*3600 + localNow.Minute()*60 + localNow.Second())
+
+	if !sched.HasTimeWindow {
+		if isDateAndWeekdayActive(dr, sched.DaysOfWeek, todayDate, todayISO) {
+			endSec := secondsUntilAllDayInactive(dr, sched.DaysOfWeek, localNow, secOfDay)
+			return true, endSec, 0
+		}
+		nextSec := secondsUntilNextDayActive(dr, sched.DaysOfWeek, localNow)
+		return false, 0, nextSec
+	}
+
+	if sched.StartMin < sched.EndMin {
+		if isDateAndWeekdayActive(dr, sched.DaysOfWeek, todayDate, todayISO) && nowMin >= sched.StartMin && nowMin < sched.EndMin {
+			rem := int64(sched.EndMin)*60 - secOfDay
 			if rem < 1 {
 				rem = 1
 			}
-			return true, rem
+			return true, rem, 0
 		}
-		return false, 0
+		return false, 0, secondsUntilNextTimedStart(dr, sched.DaysOfWeek, sched.StartMin, localNow, secOfDay)
 	}
-	// Overnight wrap: startMin > endMin (e.g. 22:00..07:00)
-	if nowMin >= rule.StartMin && containsInt(rule.DaysOfWeek, todayISO) {
-		rem := (86400 - secOfDay) + int64(rule.EndMin)*60
+
+	// Overnight wrap: StartMin > EndMin (e.g. 22:00..07:00)
+	if nowMin >= sched.StartMin && isDateAndWeekdayActive(dr, sched.DaysOfWeek, todayDate, todayISO) {
+		rem := (86400 - secOfDay) + int64(sched.EndMin)*60
 		if rem < 1 {
 			rem = 1
 		}
-		return true, rem
+		return true, rem, 0
 	}
-	if nowMin < rule.EndMin && containsInt(rule.DaysOfWeek, prevISO) {
-		rem := int64(rule.EndMin)*60 - secOfDay
+	if nowMin < sched.EndMin && isDateAndWeekdayActive(dr, sched.DaysOfWeek, prevDate, prevISO) {
+		rem := int64(sched.EndMin)*60 - secOfDay
 		if rem < 1 {
 			rem = 1
 		}
-		return true, rem
+		return true, rem, 0
 	}
-	return false, 0
+	return false, 0, secondsUntilNextTimedStart(dr, sched.DaysOfWeek, sched.StartMin, localNow, secOfDay)
 }
 
-func secondsUntilNextScheduleStart(todayISO int, secOfDay int64, days []int, startMin int) int64 {
-	startSec := int64(startMin) * 60
-	for offset := 0; offset <= 7; offset++ {
-		dayISO := ((todayISO - 1 + offset) % 7) + 1
-		if !containsInt(days, dayISO) {
-			continue
+func dateFloor(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+}
+
+func diffCalendarDays(targetDay, baseDay time.Time) int64 {
+	// Both are midnight in the same fixed-offset location, so Sub is an exact multiple of 24h.
+	return int64(targetDay.Sub(baseDay) / (24 * time.Hour))
+}
+
+func secondsUntilAllDayInactive(dr EffectiveDateRange, days []int, localNow time.Time, secOfDay int64) int64 {
+	todayFloor := dateFloor(localNow)
+	// Walk up to 7 days for any weekday gap or near effective_to boundary.
+	for offset := 1; offset <= 7; offset++ {
+		cand := todayFloor.AddDate(0, 0, offset)
+		candDate := cand.Format("2006-01-02")
+		candISO := isoWeekday(cand.Weekday())
+		if !isDateAndWeekdayActive(dr, days, candDate, candISO) {
+			rem := int64(offset)*86400 - secOfDay
+			if rem < 1 {
+				rem = 1
+			}
+			return rem
 		}
-		delta := int64(offset)*86400 + startSec - secOfDay
-		if delta > 0 {
-			return delta
+	}
+	// All 7 weekdays are active; ends only when effective_to expires (at effective_to + 1 day 00:00).
+	if dr.EffectiveTo != "" {
+		if endDate, err := time.ParseInLocation("2006-01-02", dr.EffectiveTo, localNow.Location()); err == nil {
+			afterEnd := endDate.AddDate(0, 0, 1)
+			daysDiff := diffCalendarDays(afterEnd, todayFloor)
+			if daysDiff > 0 {
+				rem := daysDiff*86400 - secOfDay
+				if rem > 0 {
+					return rem
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func secondsUntilNextDayActive(dr EffectiveDateRange, days []int, localNow time.Time) int64 {
+	todayFloor := dateFloor(localNow)
+	todayDate := todayFloor.Format("2006-01-02")
+	secOfDay := int64(localNow.Hour()*3600 + localNow.Minute()*60 + localNow.Second())
+
+	if dr.EffectiveTo != "" && todayDate >= dr.EffectiveTo {
+		return 0
+	}
+
+	searchStart := todayFloor.AddDate(0, 0, 1)
+	if dr.EffectiveFrom != "" {
+		if fromDate, err := time.ParseInLocation("2006-01-02", dr.EffectiveFrom, localNow.Location()); err == nil {
+			if fromDate.After(searchStart) {
+				searchStart = fromDate
+			}
+		}
+	}
+
+	for offset := 0; offset < 7; offset++ {
+		cand := searchStart.AddDate(0, 0, offset)
+		candDate := cand.Format("2006-01-02")
+		if dr.EffectiveTo != "" && candDate > dr.EffectiveTo {
+			return 0
+		}
+		if isDateAndWeekdayActive(dr, days, candDate, isoWeekday(cand.Weekday())) {
+			daysDiff := diffCalendarDays(cand, todayFloor)
+			delta := daysDiff*86400 - secOfDay
+			if delta > 0 {
+				return delta
+			}
+		}
+	}
+	return 0
+}
+
+func secondsUntilNextTimedStart(dr EffectiveDateRange, days []int, startMin int, localNow time.Time, secOfDay int64) int64 {
+	todayFloor := dateFloor(localNow)
+	todayDate := todayFloor.Format("2006-01-02")
+	startSec := int64(startMin) * 60
+
+	if dr.EffectiveTo != "" && todayDate > dr.EffectiveTo {
+		return 0
+	}
+
+	// Check later today first.
+	if startSec > secOfDay && isDateAndWeekdayActive(dr, days, todayDate, isoWeekday(localNow.Weekday())) {
+		return startSec - secOfDay
+	}
+
+	searchStart := todayFloor.AddDate(0, 0, 1)
+	if dr.EffectiveFrom != "" {
+		if fromDate, err := time.ParseInLocation("2006-01-02", dr.EffectiveFrom, localNow.Location()); err == nil {
+			if fromDate.After(searchStart) {
+				searchStart = fromDate
+			}
+		}
+	}
+
+	for offset := 0; offset < 7; offset++ {
+		cand := searchStart.AddDate(0, 0, offset)
+		candDate := cand.Format("2006-01-02")
+		if dr.EffectiveTo != "" && candDate > dr.EffectiveTo {
+			return 0
+		}
+		if isDateAndWeekdayActive(dr, days, candDate, isoWeekday(cand.Weekday())) {
+			daysDiff := diffCalendarDays(cand, todayFloor)
+			delta := daysDiff*86400 + startSec - secOfDay
+			if delta > 0 {
+				return delta
+			}
 		}
 	}
 	return 0

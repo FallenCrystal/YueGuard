@@ -1,5 +1,5 @@
-"""Tier 2 boundary, 9-tier precedence, and offline schedule tests for F10:
-App Usage Control Rules, 9-Tier Precedence & Offline Local Enforcement.
+"""Tier 2 boundary, 7-tier precedence, and offline schedule tests for F10:
+App Usage Control Rules, 7-Tier Precedence & Offline Local Enforcement.
 """
 
 from __future__ import annotations
@@ -13,20 +13,20 @@ from harness.processes import AgentProcess, ServerProcess
 from tier2._helpers import spawn_paired_agent, wait_agent_policy_version
 
 
-def test_f10_same_package_app_block_and_whitelist_conflict_409(
+def test_f10_allowlist_and_blocklist_coexist_and_category_target_rejected_400(
     admin_guardian: GuardianContext,
     paired_device: PairedDeviceContext,
 ) -> None:
-    """Conflicting app_block + whitelist on the same package fails 409 in both orders."""
+    """Allowlist and blocklist coexist on the same package (resolved by priority); category targets fail 400."""
     dev_id = paired_device.device_id
 
-    # Direction 1: app_block -> whitelist returns 409.
     blk = (
         admin_guardian.client.create_policy_rule(
             dev_id,
             "app_usage",
-            "app_block",
-            {"package_id": "com.f10.clash1", "action": "HARD_BLOCK"},
+            "blocklist",
+            {"target": {"type": "packages", "packages": ["com.f10.clash1"]}, "action": "HARD_BLOCK"},
+            priority=100,
         )
         .assert_status(201)
         .json()
@@ -35,32 +35,26 @@ def test_f10_same_package_app_block_and_whitelist_conflict_409(
     admin_guardian.client.create_policy_rule(
         dev_id,
         "app_usage",
-        "whitelist",
-        {"package_id": "com.f10.clash1"},
-    ).assert_error(409)
+        "allowlist",
+        {"target": {"type": "packages", "packages": ["com.f10.clash1"]}},
+        priority=200,
+    ).assert_status(201)
 
-    # Direction 2: whitelist -> app_block returns 409.
+    # Category target and legacy rule types fail 400.
+    admin_guardian.client.create_policy_rule(
+        dev_id,
+        "app_usage",
+        "blocklist",
+        {"target": {"type": "category", "value": "games"}, "action": "HARD_BLOCK"},
+    ).assert_error(400)
     admin_guardian.client.create_policy_rule(
         dev_id,
         "app_usage",
         "whitelist",
         {"package_id": "com.f10.clash2"},
-    ).assert_status(201)
-    admin_guardian.client.create_policy_rule(
-        dev_id,
-        "app_usage",
-        "app_block",
-        {"package_id": "com.f10.clash2", "action": "HARD_BLOCK"},
-    ).assert_error(409)
+    ).assert_error(400)
 
-    # Deleting the conflicting app_block unlocks creating the whitelist rule.
     admin_guardian.client.delete_policy_rule(dev_id, blk_id).assert_status(200)
-    admin_guardian.client.create_policy_rule(
-        dev_id,
-        "app_usage",
-        "whitelist",
-        {"package_id": "com.f10.clash1"},
-    ).assert_status(201)
 
 
 def test_f10_daily_quota_remaining_sec_exact_boundaries(
@@ -135,7 +129,7 @@ def test_f10_temporary_grant_override_hard_block_false_vs_true(
     admin_guardian: GuardianContext,
     agent_factory: Callable[..., AgentProcess],
 ) -> None:
-    """Tier 2 TemporaryGrant overrides Tier 4 app_block ONLY when override_hard_block=True."""
+    """Tier 2 TemporaryGrant overrides Tier 3 HARD_BLOCK blocklist ONLY when override_hard_block=True."""
     agent, dev_id = spawn_paired_agent(
         admin_guardian,
         running_server.base_url,
@@ -147,7 +141,7 @@ def test_f10_temporary_grant_override_hard_block_false_vs_true(
         admin_guardian.client.create_policy_rule(
             dev_id,
             "app_usage",
-            "app_block",
+            "blocklist",
             {"package_id": "com.f10.hard", "action": "HARD_BLOCK"},
         )
         .assert_status(201)
@@ -159,7 +153,7 @@ def test_f10_temporary_grant_override_hard_block_false_vs_true(
         == "HARD_BLOCK"
     )
 
-    # Grant with override_hard_block=False must NOT lift app_block.
+    # Grant with override_hard_block=False must NOT lift hard blocklist.
     g_no = (
         admin_guardian.client.create_grant(
             dev_id,
@@ -178,7 +172,7 @@ def test_f10_temporary_grant_override_hard_block_false_vs_true(
         == "HARD_BLOCK"
     )
 
-    # Grant with override_hard_block=True overrides app_block -> ALLOW.
+    # Grant with override_hard_block=True overrides hard blocklist -> ALLOW.
     g_yes = (
         admin_guardian.client.create_grant(
             dev_id,
@@ -238,7 +232,7 @@ def test_f10_negative_zero_quota_and_invalid_schedule_rejected_400(
             },
         ).assert_error(400)
 
-    # Invalid schedule_block start/end time boundaries.
+    # Invalid blocklist start/end time boundaries.
     for start_t, end_t in (
         ("25:99", "07:00"),
         ("22:00", "24:60"),
@@ -249,7 +243,7 @@ def test_f10_negative_zero_quota_and_invalid_schedule_rejected_400(
         admin_guardian.client.create_policy_rule(
             dev_id,
             "app_usage",
-            "schedule_block",
+            "blocklist",
             {
                 "package_id": "com.f10.badsched",
                 "start_local_time": start_t,
@@ -303,7 +297,7 @@ def test_f10_overnight_schedule_block_wrap_boundary_minutes(
         admin_guardian.client.create_policy_rule(
             dev_id,
             "app_usage",
-            "schedule_block",
+            "blocklist",
             {
                 "package_id": "com.f10.bedtime",
                 "start_local_time": "22:00",
@@ -374,7 +368,7 @@ def test_f10_system_mandatory_whitelist_cannot_be_blocked(
     )
 
     attempted_rules = [
-        ("app_block", {"package_id": "com.yueguard.android", "action": "HARD_BLOCK"}),
+        ("blocklist", {"package_id": "com.yueguard.android", "action": "HARD_BLOCK"}),
         (
             "daily_quota",
             {
@@ -386,7 +380,7 @@ def test_f10_system_mandatory_whitelist_cannot_be_blocked(
             },
         ),
         (
-            "schedule_block",
+            "blocklist",
             {
                 "package_id": "com.yueguard.android",
                 "start_local_time": "00:00",
@@ -396,7 +390,7 @@ def test_f10_system_mandatory_whitelist_cannot_be_blocked(
             },
         ),
         (
-            "schedule_block",
+            "blocklist",
             {
                 "package_id": "com.yueguard.android",
                 "start_local_time": "12:00",

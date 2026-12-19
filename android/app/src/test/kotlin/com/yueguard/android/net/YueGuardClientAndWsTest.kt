@@ -122,7 +122,7 @@ class YueGuardClientAndWsTest {
         // 3. Error envelope 409 CONFLICT decoding
         server.enqueue(
             MockResponse().setResponseCode(409).setBody(
-                """{"error":{"code":"CONFLICT","message":"conflicting app_block and whitelist"}}"""
+                """{"error":{"code":"CONFLICT","message":"policy version conflict"}}"""
             )
         )
         try {
@@ -130,7 +130,7 @@ class YueGuardClientAndWsTest {
                 accessToken = "jwt.tok.sig",
                 deviceId = "dev_1",
                 request = CreatePolicyRuleRequest(
-                    ruleType = RuleTypes.WHITELIST,
+                    ruleType = RuleTypes.ALLOWLIST,
                     payload = buildJsonObject { put("package_id", "com.game.a") },
                 ),
             )

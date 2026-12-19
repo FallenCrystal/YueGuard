@@ -1,10 +1,14 @@
 import type { AppGroup, PolicyBundle, PolicyRule, TemporaryGrant } from '@yueguard/api-client';
 
-// Pure-TS 9-Tier `app_usage` Local Policy Evaluator mirroring backend/internal/modules/appusage/eval/evaluator.go.
+// Pure-TS 7-Tier `app_usage` Local Policy Evaluator mirroring backend/internal/modules/appusage/eval/{rules,evaluator}.go.
 
 export type EnforcementDecisionKind = 'ALLOW' | 'WARN' | 'SOFT_BLOCK' | 'HARD_BLOCK';
 
-export type RuleTargetType = 'package' | 'app_group' | 'category' | 'global';
+export type RuleTargetType = 'package' | 'packages' | 'app_group' | 'global';
+
+export type QuotaMode = 'shared' | 'per_app';
+
+export type AppUsageRuleType = 'allowlist' | 'blocklist' | 'daily_quota' | 'session_limit';
 
 export interface ParsedRuleTarget {
   type: RuleTargetType;
@@ -12,9 +16,22 @@ export interface ParsedRuleTarget {
   packages?: string[];
 }
 
+export interface EffectiveDateRange {
+  effectiveFrom?: string; // YYYY-MM-DD (inclusive local date)
+  effectiveTo?: string; // YYYY-MM-DD (inclusive local date)
+}
+
+export interface ParsedTimeWindow {
+  daysOfWeek: number[]; // ISO 1=Mon..7=Sun, sorted & deduplicated
+  hasTimeWindow: boolean;
+  startLocalTime?: string;
+  endLocalTime?: string;
+  startMin: number;
+  endMin: number;
+}
+
 export interface EvaluationInput {
   packageId: string;
-  category?: string;
   nowUtcMs?: number;
   serverSkewMs?: number;
   timezoneOffsetMin: number;
@@ -24,7 +41,6 @@ export interface EvaluationInput {
   cooldownUntilByRuleMs?: Record<string, number>;
   firedWarnings?: Record<string, boolean>;
   appGroups?: readonly AppGroup[];
-  appCategoryByPackage?: Record<string, string>;
   extraLocalGrants?: readonly TemporaryGrant[];
   systemMandatoryWhitelist?: readonly string[];
 }
@@ -38,6 +54,7 @@ export interface EvaluationResult {
   remainingSec: number;
   warnThresholdSec: number;
   nextDeadlineSec: number;
+  cooldownSec?: number;
   matchedGrantId?: string;
   warningKey?: string;
 }
@@ -54,17 +71,7 @@ export const DEFAULT_SYSTEM_MANDATORY_WHITELIST: readonly string[] = [
   'com.google.android.apps.nexuslauncher',
 ] as const;
 
-export const STANDARD_APP_CATEGORIES = [
-  'games',
-  'social',
-  'video',
-  'education',
-  'productivity',
-  'communication',
-  'browser',
-  'system',
-  'other',
-] as const;
+const ALL_ISO_WEEKDAYS: readonly number[] = [1, 2, 3, 4, 5, 6, 7];
 
 function decisionRank(d: EnforcementDecisionKind): number {
   switch (d) {
@@ -82,10 +89,9 @@ function decisionRank(d: EnforcementDecisionKind): number {
 function scopeRank(t: RuleTargetType): number {
   switch (t) {
     case 'package':
-      return 4;
-    case 'app_group':
+    case 'packages':
       return 3;
-    case 'category':
+    case 'app_group':
       return 2;
     default:
       return 1;
@@ -101,19 +107,22 @@ function normalizeAction(raw: unknown, fallback: EnforcementDecisionKind = 'HARD
   return fallback;
 }
 
-function sanitizePackages(raw: unknown): string[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
+function sanitizePackages(raw: unknown): string[] | null {
+  if (!Array.isArray(raw)) return null;
+  if (raw.length > 500) return null;
   const out: string[] = [];
   const seen = new Set<string>();
   for (const item of raw) {
-    if (typeof item !== 'string') continue;
+    if (typeof item !== 'string') return null;
     const trimmed = item.trim();
-    if (trimmed && !seen.has(trimmed)) {
+    if (!trimmed) continue;
+    if (trimmed.length > 255 || /\s/.test(trimmed)) return null;
+    if (!seen.has(trimmed)) {
       seen.add(trimmed);
       out.push(trimmed);
     }
   }
-  return out.length > 0 ? out : undefined;
+  return out;
 }
 
 function normalizeCandidateTarget(t: ParsedRuleTarget): ParsedRuleTarget | null {
@@ -126,23 +135,38 @@ function normalizeCandidateTarget(t: ParsedRuleTarget): ParsedRuleTarget | null 
     return null;
   }
   if (type === 'package') {
-    if (!val || /\s/.test(val)) return null;
-    if (val === '*') return { type: 'global', value: '*' };
+    if (!val || val.length > 255 || /\s/.test(val)) return null;
     return { type: 'package', value: val };
   }
-  if (type === 'app_group') {
-    if (!val) return null;
-    return { type: 'app_group', value: val, packages: t.packages };
+  if (type === 'packages') {
+    if (!t.packages || t.packages.length === 0) return null;
+    return { type: 'packages', value: '', packages: t.packages };
   }
-  if (type === 'category') {
-    if (!val) return null;
-    return { type: 'category', value: val.toLowerCase() };
+  if (type === 'app_group') {
+    if (!val || val.length > 255) return null;
+    return { type: 'app_group', value: val, packages: t.packages };
   }
   return null;
 }
 
+function targetsEquivalent(a: ParsedRuleTarget, b: ParsedRuleTarget): boolean {
+  if (a.type !== b.type || a.value !== b.value) return false;
+  if (a.type === 'packages' || (a.type === 'app_group' && (a.packages?.length ?? 0) > 0 && (b.packages?.length ?? 0) > 0)) {
+    const pa = [...(a.packages ?? [])].sort();
+    const pb = [...(b.packages ?? [])].sort();
+    if (pa.length !== pb.length) return false;
+    return pa.every((v, idx) => v === pb[idx]);
+  }
+  return true;
+}
+
 export function parseRuleTarget(payload: Record<string, unknown>): ParsedRuleTarget | null {
   const candidates: ParsedRuleTarget[] = [];
+
+  // Category target is explicitly rejected.
+  if ('category' in payload && payload['category'] !== null && payload['category'] !== undefined) {
+    return null;
+  }
 
   // 1. Nested `target`
   if ('target' in payload && payload['target'] !== null && payload['target'] !== undefined) {
@@ -153,19 +177,28 @@ export function parseRuleTarget(payload: Record<string, unknown>): ParsedRuleTar
       if (v === '*' || v.toLowerCase() === 'global') {
         candidates.push({ type: 'global', value: '*' });
       } else {
-        candidates.push({ type: 'package', value: v });
+        return null;
       }
     } else if (rawTarget && typeof rawTarget === 'object' && !Array.isArray(rawTarget)) {
       const obj = rawTarget as Record<string, unknown>;
       const rawType = typeof obj['type'] === 'string' ? obj['type'].trim().toLowerCase() : '';
       const rawVal = typeof obj['value'] === 'string' ? obj['value'].trim() : '';
-      if (rawType !== 'global' && rawType !== 'package' && rawType !== 'app_group' && rawType !== 'category') {
+      if (rawType !== 'global' && rawType !== 'package' && rawType !== 'packages' && rawType !== 'app_group') {
         return null;
       }
-      if ('packages' in obj && obj['packages'] !== null && obj['packages'] !== undefined && !Array.isArray(obj['packages'])) {
-        return null;
+      let pkgs: string[] | undefined;
+      if ('packages' in obj && obj['packages'] !== null && obj['packages'] !== undefined) {
+        const clean = sanitizePackages(obj['packages']);
+        if (clean === null) return null;
+        pkgs = clean;
       }
-      const pkgs = sanitizePackages(obj['packages']);
+      if ((!pkgs || pkgs.length === 0) && (rawType === 'packages' || rawType === 'app_group')) {
+        if ('packages' in payload && payload['packages'] !== null && payload['packages'] !== undefined) {
+          const clean = sanitizePackages(payload['packages']);
+          if (clean === null) return null;
+          pkgs = clean;
+        }
+      }
       const parsed = normalizeCandidateTarget({ type: rawType, value: rawVal, packages: pkgs });
       if (!parsed) return null;
       candidates.push(parsed);
@@ -182,7 +215,7 @@ export function parseRuleTarget(payload: Record<string, unknown>): ParsedRuleTar
   if (hasFlatType || hasFlatVal) {
     if (!hasFlatType || typeof payload['target_type'] !== 'string') return null;
     const flatType = payload['target_type'].trim().toLowerCase();
-    if (flatType !== 'global' && flatType !== 'package' && flatType !== 'app_group' && flatType !== 'category') {
+    if (flatType !== 'global' && flatType !== 'package' && flatType !== 'packages' && flatType !== 'app_group') {
       return null;
     }
     const flatVal =
@@ -191,16 +224,21 @@ export function parseRuleTarget(payload: Record<string, unknown>): ParsedRuleTar
         : typeof payload['target_id'] === 'string'
           ? payload['target_id'].trim()
           : '';
-    const parsed = normalizeCandidateTarget({ type: flatType, value: flatVal });
+    let pkgs: string[] | undefined;
+    if ('packages' in payload && payload['packages'] !== null && payload['packages'] !== undefined) {
+      const clean = sanitizePackages(payload['packages']);
+      if (clean === null) return null;
+      pkgs = clean;
+    }
+    const parsed = normalizeCandidateTarget({ type: flatType, value: flatVal, packages: pkgs });
     if (!parsed) return null;
     candidates.push(parsed);
   }
 
-  // 3. Shorthand fields (`package_id`, `app_group_id`, `category`) — at most one allowed.
+  // 3. Shorthand fields (`package_id`, `app_group_id`, or standalone `packages`)
   const shorthandDefs: ReadonlyArray<{ key: string; type: RuleTargetType }> = [
     { key: 'package_id', type: 'package' },
     { key: 'app_group_id', type: 'app_group' },
-    { key: 'category', type: 'category' },
   ];
   let shorthandCount = 0;
   for (const def of shorthandDefs) {
@@ -216,35 +254,176 @@ export function parseRuleTarget(payload: Record<string, unknown>): ParsedRuleTar
     if (!parsed) return null;
     candidates.push(parsed);
   }
+  if (candidates.length === 0 && 'packages' in payload && payload['packages'] !== null && payload['packages'] !== undefined) {
+    const clean = sanitizePackages(payload['packages']);
+    if (clean === null || clean.length === 0) return null;
+    shorthandCount += 1;
+    candidates.push({ type: 'packages', value: '', packages: clean });
+  }
   if (shorthandCount > 1 || candidates.length === 0) {
     return null;
   }
 
-  // Reject conflicting target representations (matches Go rules.go:244-255 & Kotlin PolicyEvaluator.kt:406-408).
   const normalized: ParsedRuleTarget = { ...candidates[0]! };
   for (let i = 1; i < candidates.length; i++) {
     const other = candidates[i]!;
-    if (other.type !== normalized.type || other.value !== normalized.value) {
-      return null;
-    }
+    if (!targetsEquivalent(normalized, other)) return null;
     if ((!normalized.packages || normalized.packages.length === 0) && other.packages && other.packages.length > 0) {
       normalized.packages = other.packages;
     }
   }
 
-  // Top-level `packages` fallback for app_group targets (matches Go rules.go:258-266 & Kotlin PolicyEvaluator.kt:411-416).
   if (normalized.type === 'app_group' && (!normalized.packages || normalized.packages.length === 0)) {
     if ('packages' in payload && payload['packages'] !== null && payload['packages'] !== undefined) {
-      if (!Array.isArray(payload['packages'])) return null;
-      const pkgs = sanitizePackages(payload['packages']);
-      if (pkgs) normalized.packages = pkgs;
+      const clean = sanitizePackages(payload['packages']);
+      if (clean === null) return null;
+      if (clean.length > 0) normalized.packages = clean;
+    }
+  }
+  if (normalized.type !== 'app_group' && normalized.type !== 'packages') {
+    if ('packages' in payload && payload['packages'] !== null && payload['packages'] !== undefined) {
+      return null;
     }
   }
 
   return normalized;
 }
 
-function buildAppGroupMap(
+export function isValidYYYYMMDD(raw: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+  if (!m) return false;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+}
+
+export function parseEffectiveDateRange(payload: Record<string, unknown>): EffectiveDateRange | null {
+  let effectiveFrom: string | undefined;
+  let effectiveTo: string | undefined;
+
+  if ('effective_from' in payload && payload['effective_from'] !== null && payload['effective_from'] !== undefined) {
+    if (typeof payload['effective_from'] !== 'string') return null;
+    const s = payload['effective_from'].trim();
+    if (s) {
+      if (!isValidYYYYMMDD(s)) return null;
+      effectiveFrom = s;
+    }
+  }
+  if ('effective_to' in payload && payload['effective_to'] !== null && payload['effective_to'] !== undefined) {
+    if (typeof payload['effective_to'] !== 'string') return null;
+    const s = payload['effective_to'].trim();
+    if (s) {
+      if (!isValidYYYYMMDD(s)) return null;
+      effectiveTo = s;
+    }
+  }
+  if (effectiveFrom && effectiveTo && effectiveFrom > effectiveTo) {
+    return null;
+  }
+  return { effectiveFrom, effectiveTo };
+}
+
+export function isDateInRange(localDate: string, dr: EffectiveDateRange): boolean {
+  if (dr.effectiveFrom && localDate < dr.effectiveFrom) return false;
+  if (dr.effectiveTo && localDate > dr.effectiveTo) return false;
+  return true;
+}
+
+export function getRuleDateStatus(dr: EffectiveDateRange, todayDate: string): 'permanent' | 'active' | 'upcoming' | 'expired' {
+  if (!dr.effectiveFrom && !dr.effectiveTo) return 'permanent';
+  if (dr.effectiveFrom && todayDate < dr.effectiveFrom) return 'upcoming';
+  if (dr.effectiveTo && todayDate > dr.effectiveTo) return 'expired';
+  return 'active';
+}
+
+function parseOptionalDaysOfWeek(payload: Record<string, unknown>): number[] | null {
+  if (!('days_of_week' in payload) || payload['days_of_week'] === null || payload['days_of_week'] === undefined) {
+    return [...ALL_ISO_WEEKDAYS];
+  }
+  const raw = payload['days_of_week'];
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const set = new Set<number>();
+  for (const item of raw) {
+    if (typeof item !== 'number' || !Number.isInteger(item) || item < 1 || item > 7) return null;
+    set.add(item);
+  }
+  return [...set].sort((a, b) => a - b);
+}
+
+function parseHHMM(raw: unknown, allow2400: boolean): number | null {
+  if (typeof raw !== 'string') return null;
+  const m = /^(\d{2}):(\d{2})$/.exec(raw.trim());
+  if (!m) return null;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (allow2400 && hh === 24 && mm === 0) return 1440;
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+  return hh * 60 + mm;
+}
+
+export function parseTimeWindow(payload: Record<string, unknown>): ParsedTimeWindow | null {
+  const days = parseOptionalDaysOfWeek(payload);
+  if (!days) return null;
+
+  const rawStart = payload['start_local_time'];
+  const rawEnd = payload['end_local_time'];
+  const startStr =
+    rawStart === undefined || rawStart === null
+      ? ''
+      : typeof rawStart === 'string'
+        ? rawStart.trim()
+        : null;
+  const endStr =
+    rawEnd === undefined || rawEnd === null
+      ? ''
+      : typeof rawEnd === 'string'
+        ? rawEnd.trim()
+        : null;
+
+  if (startStr === null || endStr === null) return null;
+  if (!startStr && !endStr) {
+    return { daysOfWeek: days, hasTimeWindow: false, startMin: 0, endMin: 0 };
+  }
+  if (!startStr || !endStr) return null;
+
+  const startMin = parseHHMM(startStr, false);
+  const endMin = parseHHMM(endStr, true);
+  if (startMin === null || endMin === null || startMin === endMin) return null;
+
+  return {
+    daysOfWeek: days,
+    hasTimeWindow: true,
+    startLocalTime: startStr,
+    endLocalTime: endStr,
+    startMin,
+    endMin,
+  };
+}
+
+function parseQuotaMode(raw: unknown): QuotaMode | null {
+  if (raw === undefined || raw === null) return 'shared';
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim().toLowerCase();
+  if (s === '' || s === 'shared') return 'shared';
+  if (s === 'per_app') return 'per_app';
+  return null;
+}
+
+export function resolveDailyQuotaLimits(payload: Record<string, unknown>): { weekdaySec: number; weekendSec: number } | null {
+  const weekday = toNumber(payload['weekday_limit_sec']);
+  const weekend = toNumber(payload['weekend_limit_sec']);
+  const fallbackLimit = toNumber(payload['daily_limit_sec']) ?? toNumber(payload['limit_sec']);
+  const effWeekday = weekday ?? weekend ?? fallbackLimit;
+  const effWeekend = weekend ?? weekday ?? fallbackLimit;
+  if (effWeekday === null || effWeekend === null) return null;
+  if (effWeekday < 0 || effWeekday > 86400 || effWeekend < 0 || effWeekend > 86400) return null;
+  if (effWeekday === 0 && effWeekend === 0) return null;
+  return { weekdaySec: effWeekday, weekendSec: effWeekend };
+}
+
+export function buildAppGroupMap(
   appGroups: readonly AppGroup[] | undefined,
   bundle: PolicyBundle | null | undefined,
 ): Map<string, Set<string>> {
@@ -293,20 +472,20 @@ function buildAppGroupMap(
   return map;
 }
 
-function targetMatchesApp(
+export function targetMatchesApp(
   target: ParsedRuleTarget,
   packageId: string,
-  category: string,
   groupMap: Map<string, Set<string>>,
 ): boolean {
   switch (target.type) {
     case 'global':
       return true;
     case 'package':
-      return target.value === packageId;
-    case 'category':
-      return Boolean(category) && target.value.toLowerCase() === category.toLowerCase();
+      return Boolean(packageId) && target.value === packageId;
+    case 'packages':
+      return Boolean(packageId) && Boolean(target.packages?.includes(packageId));
     case 'app_group': {
+      if (!packageId) return false;
       if (target.packages && target.packages.includes(packageId)) return true;
       const members = groupMap.get(target.value);
       return Boolean(members?.has(packageId));
@@ -317,60 +496,57 @@ function targetMatchesApp(
 function grantMatchesApp(
   grant: TemporaryGrant,
   packageId: string,
-  category: string,
   groupMap: Map<string, Set<string>>,
 ): boolean {
   if (grant.module_id !== 'app_usage') return false;
   const payload = grant.payload ?? {};
   if (Object.keys(payload).length === 0) return true;
+  if ('category' in payload && payload['category'] !== null && payload['category'] !== undefined) {
+    return false;
+  }
 
-  // Structured nested `target` or flat `target_type` MUST validate cleanly via parseRuleTarget
-  // (rejects conflicting `{ target, package_id }` fail-closed, matching Go & Kotlin).
   const hasStructuredTarget =
     ('target' in payload && payload['target'] !== null && payload['target'] !== undefined) ||
     ('target_type' in payload && payload['target_type'] !== null && payload['target_type'] !== undefined);
   if (hasStructuredTarget) {
     const parsed = parseRuleTarget(payload);
     if (!parsed) return false;
-    return targetMatchesApp(parsed, packageId, category, groupMap);
+    return targetMatchesApp(parsed, packageId, groupMap);
+  }
+  if (
+    ('target_value' in payload && payload['target_value'] !== null && payload['target_value'] !== undefined) ||
+    ('target_id' in payload && payload['target_id'] !== null && payload['target_id'] !== undefined)
+  ) {
+    return false;
   }
 
-  // Shorthand grant fields (mirrors Go evaluator.go:765-792 & Kotlin PolicyEvaluator.kt:770-790):
-  // Empty shorthand strings (e.g. `{ package_id: "", extra_sec: 900 }`) act as global wildcard.
   const rawPkg = payload['package_id'];
   const rawGrp = payload['app_group_id'];
-  const rawCat = payload['category'];
+  const rawPkgs = payload['packages'];
+  const hasPackagesKey = 'packages' in payload && rawPkgs !== undefined && rawPkgs !== null;
   if (
     (rawPkg !== undefined && rawPkg !== null && typeof rawPkg !== 'string') ||
     (rawGrp !== undefined && rawGrp !== null && typeof rawGrp !== 'string') ||
-    (rawCat !== undefined && rawCat !== null && typeof rawCat !== 'string')
+    (hasPackagesKey && !Array.isArray(rawPkgs))
   ) {
     return false;
   }
   const pPkg = typeof rawPkg === 'string' ? rawPkg.trim() : '';
   const pGrp = typeof rawGrp === 'string' ? rawGrp.trim() : '';
-  const pCat = typeof rawCat === 'string' ? rawCat.trim().toLowerCase() : '';
+  const pPkgs = hasPackagesKey ? sanitizePackages(rawPkgs) : null;
+  if (hasPackagesKey && pPkgs === null) return false;
 
-  if (!pPkg && !pGrp && !pCat) return true;
+  if (!pPkg && !pGrp && !hasPackagesKey) return true;
   if (pPkg === '*') return true;
   if (pPkg) return pPkg === packageId;
   if (pGrp) {
-    const inlinePkgs = sanitizePackages(payload['packages']);
-    return targetMatchesApp({ type: 'app_group', value: pGrp, packages: inlinePkgs }, packageId, category, groupMap);
+    return targetMatchesApp({ type: 'app_group', value: pGrp, packages: pPkgs ?? undefined }, packageId, groupMap);
   }
-  if (pCat) return Boolean(category) && pCat === category.toLowerCase();
+  if (hasPackagesKey) {
+    if (!pPkgs || pPkgs.length === 0) return false;
+    return pPkgs.includes(packageId);
+  }
   return false;
-}
-
-function parseHHMM(raw: unknown, allow2400: boolean): number | null {
-  if (typeof raw !== 'string') return null;
-  const m = /^(\d{2}):(\d{2})$/.exec(raw.trim());
-  if (!m) return null;
-  const hh = Number(m[1]);
-  const mm = Number(m[2]);
-  if (allow2400 && hh === 24 && mm === 0) return 1440;
-  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
-  return hh * 60 + mm;
 }
 
 function toNumber(raw: unknown): number | null {
@@ -378,29 +554,46 @@ function toNumber(raw: unknown): number | null {
   return null;
 }
 
-function parseThresholds(raw: unknown): number[] {
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 1 && v <= 86400)
-    .map((v) => Math.floor(v))
-    .sort((a, b) => a - b);
+function parseThresholds(raw: unknown): number[] | null {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > 10) return null;
+  const out: number[] = [];
+  for (const v of raw) {
+    if (typeof v !== 'number' || !Number.isFinite(v) || !Number.isInteger(v) || v < 1 || v > 86400) {
+      return null;
+    }
+    out.push(v);
+  }
+  return out.sort((a, b) => a - b);
 }
 
-function computeUsedTodayForTarget(
+export function computeUsedTodayForTarget(
   target: ParsedRuleTarget,
+  quotaMode: QuotaMode,
   packageId: string,
   usedByPkg: Record<string, number>,
   usedTotalSec: number,
-  appCatByPkg: Record<string, string>,
   groupMap: Map<string, Set<string>>,
 ): number {
+  const pkgUsed = usedByPkg[packageId] ?? 0;
+  if (quotaMode === 'per_app' || target.type === 'package') {
+    return pkgUsed;
+  }
+
   switch (target.type) {
-    case 'package':
-      return usedByPkg[packageId] ?? 0;
     case 'global': {
       let sum = 0;
       for (const v of Object.values(usedByPkg)) sum += v;
-      return Math.max(sum, usedTotalSec);
+      return Math.max(sum, usedTotalSec, pkgUsed);
+    }
+    case 'packages': {
+      const members = new Set<string>(target.packages ?? []);
+      if (packageId) members.add(packageId);
+      let sum = 0;
+      for (const p of members) {
+        sum += usedByPkg[p] ?? 0;
+      }
+      return sum;
     }
     case 'app_group': {
       const members = new Set<string>(target.packages ?? []);
@@ -408,25 +601,33 @@ function computeUsedTodayForTarget(
       if (groupMembers) {
         for (const p of groupMembers) members.add(p);
       }
-      members.add(packageId);
+      if (packageId) members.add(packageId);
       let sum = 0;
       for (const p of members) {
         sum += usedByPkg[p] ?? 0;
       }
       return sum;
     }
-    case 'category': {
-      let sum = 0;
-      const want = target.value.toLowerCase();
-      for (const [pkg, sec] of Object.entries(usedByPkg)) {
-        const cat = (appCatByPkg[pkg] ?? '').toLowerCase();
-        if (cat === want || pkg === packageId) {
-          sum += sec;
-        }
-      }
-      return sum;
-    }
   }
+}
+
+interface AccessCandidate {
+  isBlock: boolean;
+  bypassQuotas: boolean;
+  decision: EnforcementDecisionKind;
+  priority: number;
+  scope: RuleTargetType;
+  ruleId: string;
+  ruleType: string;
+  reason: string;
+  endSec: number;
+}
+
+interface InactiveAccessWindow {
+  isBlock: boolean;
+  bypassQuotas: boolean;
+  priority: number;
+  nextStartSec: number;
 }
 
 interface Candidate {
@@ -438,7 +639,37 @@ interface Candidate {
   reason: string;
   remainingSec: number;
   warnThresholdSec: number;
+  cooldownSec?: number;
   warningKey?: string;
+}
+
+function compareRuleId(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isBetterAccessCandidate(a: AccessCandidate, b: AccessCandidate): boolean {
+  if (a.priority !== b.priority) return a.priority > b.priority;
+  if (a.isBlock !== b.isBlock) return a.isBlock;
+  if (a.isBlock) {
+    const dr = decisionRank(a.decision) - decisionRank(b.decision);
+    if (dr !== 0) return dr > 0;
+  } else if (a.bypassQuotas !== b.bypassQuotas) {
+    return a.bypassQuotas;
+  }
+  const sr = scopeRank(a.scope) - scopeRank(b.scope);
+  if (sr !== 0) return sr > 0;
+  return compareRuleId(a.ruleId, b.ruleId) < 0;
+}
+
+function pickBestAccessCandidate(candidates: readonly AccessCandidate[]): AccessCandidate | null {
+  if (candidates.length === 0) return null;
+  let best = candidates[0]!;
+  for (let i = 1; i < candidates.length; i++) {
+    if (isBetterAccessCandidate(candidates[i]!, best)) {
+      best = candidates[i]!;
+    }
+  }
+  return best;
 }
 
 function pickBestCandidate(candidates: readonly Candidate[]): Candidate | null {
@@ -446,10 +677,10 @@ function pickBestCandidate(candidates: readonly Candidate[]): Candidate | null {
   const sorted = [...candidates].sort((a, b) => {
     const dr = decisionRank(b.decision) - decisionRank(a.decision);
     if (dr !== 0) return dr;
+    if (a.priority !== b.priority) return b.priority - a.priority;
     const sr = scopeRank(b.scope) - scopeRank(a.scope);
     if (sr !== 0) return sr;
-    if (a.priority !== b.priority) return a.priority - b.priority;
-    return a.ruleId.localeCompare(b.ruleId);
+    return compareRuleId(a.ruleId, b.ruleId);
   });
   return sorted[0] ?? null;
 }
@@ -460,36 +691,185 @@ function foldMinPositive(cur: number, next: number): number {
   return Math.min(cur, next);
 }
 
-function secondsUntilNextScheduleStart(
+// --- Local Calendar Date Helpers (deterministic on UTC-shifted Date) ---
+
+function formatDateUTC(dt: Date): string {
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function parseDateUTC(ymd: string): number {
+  const [y, m, d] = ymd.split('-').map(Number);
+  return Date.UTC(y!, m! - 1, d!);
+}
+
+function isoWeekdayUTC(dt: Date): number {
+  const raw = dt.getUTCDay();
+  return raw === 0 ? 7 : raw;
+}
+
+const MS_PER_DAY = 86_400_000;
+
+function secondsUntilAllDayInactive(
+  dr: EffectiveDateRange,
+  days: readonly number[],
+  todayFloorMs: number,
+  nowSecOfDay: number,
+): number {
+  for (let offset = 1; offset <= 7; offset++) {
+    const cand = new Date(todayFloorMs + offset * MS_PER_DAY);
+    const candDate = formatDateUTC(cand);
+    const candISO = isoWeekdayUTC(cand);
+    if (!isDateInRange(candDate, dr) || !days.includes(candISO)) {
+      return Math.max(1, offset * 86400 - nowSecOfDay);
+    }
+  }
+  if (dr.effectiveTo) {
+    const afterEndMs = parseDateUTC(dr.effectiveTo) + MS_PER_DAY;
+    const daysDiff = Math.round((afterEndMs - todayFloorMs) / MS_PER_DAY);
+    if (daysDiff > 0) {
+      const rem = daysDiff * 86400 - nowSecOfDay;
+      if (rem > 0) return rem;
+    }
+  }
+  return -1;
+}
+
+function secondsUntilNextDayActive(
+  dr: EffectiveDateRange,
+  days: readonly number[],
+  todayFloorMs: number,
+  todayDate: string,
+  nowSecOfDay: number,
+): number {
+  if (dr.effectiveTo && todayDate >= dr.effectiveTo) return -1;
+  let searchStartMs = todayFloorMs + MS_PER_DAY;
+  if (dr.effectiveFrom) {
+    const fromMs = parseDateUTC(dr.effectiveFrom);
+    if (fromMs > searchStartMs) searchStartMs = fromMs;
+  }
+  for (let offset = 0; offset < 7; offset++) {
+    const candMs = searchStartMs + offset * MS_PER_DAY;
+    const cand = new Date(candMs);
+    const candDate = formatDateUTC(cand);
+    if (dr.effectiveTo && candDate > dr.effectiveTo) return -1;
+    if (isDateInRange(candDate, dr) && days.includes(isoWeekdayUTC(cand))) {
+      const daysDiff = Math.round((candMs - todayFloorMs) / MS_PER_DAY);
+      const delta = daysDiff * 86400 - nowSecOfDay;
+      if (delta > 0) return delta;
+    }
+  }
+  return -1;
+}
+
+function secondsUntilNextTimedStart(
+  dr: EffectiveDateRange,
   days: readonly number[],
   startMin: number,
+  todayFloorMs: number,
+  todayDate: string,
   todayISO: number,
   nowSecOfDay: number,
 ): number {
-  if (days.length === 0) return -1;
   const startSec = startMin * 60;
-  let best = -1;
-  for (let deltaDay = 0; deltaDay <= 7; deltaDay++) {
-    const iso = ((todayISO - 1 + deltaDay) % 7) + 1;
-    if (!days.includes(iso)) continue;
-    const diff = deltaDay * 86400 + startSec - nowSecOfDay;
-    if (diff > 0) {
-      best = foldMinPositive(best, diff);
-      break;
+  if (dr.effectiveTo && todayDate > dr.effectiveTo) return -1;
+
+  if (startSec > nowSecOfDay && isDateInRange(todayDate, dr) && days.includes(todayISO)) {
+    return startSec - nowSecOfDay;
+  }
+
+  let searchStartMs = todayFloorMs + MS_PER_DAY;
+  if (dr.effectiveFrom) {
+    const fromMs = parseDateUTC(dr.effectiveFrom);
+    if (fromMs > searchStartMs) searchStartMs = fromMs;
+  }
+  for (let offset = 0; offset < 7; offset++) {
+    const candMs = searchStartMs + offset * MS_PER_DAY;
+    const cand = new Date(candMs);
+    const candDate = formatDateUTC(cand);
+    if (dr.effectiveTo && candDate > dr.effectiveTo) return -1;
+    if (isDateInRange(candDate, dr) && days.includes(isoWeekdayUTC(cand))) {
+      const daysDiff = Math.round((candMs - todayFloorMs) / MS_PER_DAY);
+      const delta = daysDiff * 86400 + startSec - nowSecOfDay;
+      if (delta > 0) return delta;
     }
   }
-  return best;
+  return -1;
+}
+
+export function evaluateScheduleWindow(
+  sched: ParsedTimeWindow,
+  dr: EffectiveDateRange,
+  todayFloorMs: number,
+  todayDate: string,
+  prevDate: string,
+  todayISO: number,
+  prevISO: number,
+  nowMin: number,
+  nowSecOfDay: number,
+): { active: boolean; endSec: number; nextStartSec: number } {
+  if (!sched.hasTimeWindow) {
+    if (isDateInRange(todayDate, dr) && sched.daysOfWeek.includes(todayISO)) {
+      return {
+        active: true,
+        endSec: secondsUntilAllDayInactive(dr, sched.daysOfWeek, todayFloorMs, nowSecOfDay),
+        nextStartSec: -1,
+      };
+    }
+    return {
+      active: false,
+      endSec: -1,
+      nextStartSec: secondsUntilNextDayActive(dr, sched.daysOfWeek, todayFloorMs, todayDate, nowSecOfDay),
+    };
+  }
+
+  if (sched.startMin < sched.endMin) {
+    if (isDateInRange(todayDate, dr) && sched.daysOfWeek.includes(todayISO) && nowMin >= sched.startMin && nowMin < sched.endMin) {
+      return {
+        active: true,
+        endSec: Math.max(1, sched.endMin * 60 - nowSecOfDay),
+        nextStartSec: -1,
+      };
+    }
+    return {
+      active: false,
+      endSec: -1,
+      nextStartSec: secondsUntilNextTimedStart(dr, sched.daysOfWeek, sched.startMin, todayFloorMs, todayDate, todayISO, nowSecOfDay),
+    };
+  }
+
+  // Overnight wrap
+  if (nowMin >= sched.startMin && isDateInRange(todayDate, dr) && sched.daysOfWeek.includes(todayISO)) {
+    return {
+      active: true,
+      endSec: Math.max(1, 86400 - nowSecOfDay + sched.endMin * 60),
+      nextStartSec: -1,
+    };
+  }
+  if (nowMin < sched.endMin && isDateInRange(prevDate, dr) && sched.daysOfWeek.includes(prevISO)) {
+    return {
+      active: true,
+      endSec: Math.max(1, sched.endMin * 60 - nowSecOfDay),
+      nextStartSec: -1,
+    };
+  }
+  return {
+    active: false,
+    endSec: -1,
+    nextStartSec: secondsUntilNextTimedStart(dr, sched.daysOfWeek, sched.startMin, todayFloorMs, todayDate, todayISO, nowSecOfDay),
+  };
 }
 
 /**
- * Evaluates a foreground app against the active PolicyBundle using exact 9-tier precedence.
+ * Evaluates a foreground app against the active PolicyBundle using exact 7-tier precedence.
  */
 export function evaluateAppUsagePolicy(
   bundle: PolicyBundle | null | undefined,
   input: EvaluationInput,
 ): EvaluationResult {
   const pkg = input.packageId.trim();
-  const category = (input.category ?? input.appCategoryByPackage?.[pkg] ?? '').toLowerCase();
   const nowUtcMs = input.nowUtcMs ?? Date.now();
   const serverSkewMs = input.serverSkewMs ?? 0;
   const adjustedUtcMs = nowUtcMs - serverSkewMs;
@@ -501,10 +881,13 @@ export function evaluateAppUsagePolicy(
   const localSec = shifted.getUTCSeconds();
   const nowMin = localHour * 60 + localMin;
   const nowSecOfDay = nowMin * 60 + localSec;
-  const rawDay = shifted.getUTCDay(); // 0=Sun..6=Sat
-  const todayISO = rawDay === 0 ? 7 : rawDay; // 1=Mon..7=Sun
+  const todayISO = isoWeekdayUTC(shifted);
   const prevISO = ((todayISO + 5) % 7) + 1;
   const isWeekend = todayISO === 6 || todayISO === 7;
+  const todayFloorMs = Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate());
+  const todayDate = formatDateUTC(shifted);
+  const prevDate = formatDateUTC(new Date(todayFloorMs - MS_PER_DAY));
+  const secUntilMidnight = Math.max(1, 86400 - nowSecOfDay);
 
   // Tier 1: System Mandatory Whitelist.
   const sysWhitelist = input.systemMandatoryWhitelist ?? DEFAULT_SYSTEM_MANDATORY_WHITELIST;
@@ -526,34 +909,79 @@ export function evaluateAppUsagePolicy(
     (r) => r.enabled && r.module_id === 'app_usage',
   );
 
-  // Collect matching Tier 3 (explicit whitelist) and Tier 4 (app_block) up front for Tier 2 interaction.
-  let matchingWhitelistRule: PolicyRule | null = null;
-  const appBlockCandidates: Candidate[] = [];
+  // Pre-evaluate Tier 3 access rules (allowlist & blocklist) for Tier 2 grant interaction.
+  const activeAccess: AccessCandidate[] = [];
+  const inactiveAccess: InactiveAccessWindow[] = [];
 
   for (const r of rules) {
+    if (r.rule_type !== 'allowlist' && r.rule_type !== 'blocklist') continue;
     const target = parseRuleTarget(r.payload);
-    if (!target || !targetMatchesApp(target, pkg, category, groupMap)) continue;
+    if (!target || !targetMatchesApp(target, pkg, groupMap)) continue;
+    const sched = parseTimeWindow(r.payload);
+    const dr = parseEffectiveDateRange(r.payload);
+    if (!sched || !dr) continue;
+
+    const { active, endSec, nextStartSec } = evaluateScheduleWindow(
+      sched,
+      dr,
+      todayFloorMs,
+      todayDate,
+      prevDate,
+      todayISO,
+      prevISO,
+      nowMin,
+      nowSecOfDay,
+    );
     const ruleId = r.rule_id || r.id;
-    if (r.rule_type === 'whitelist' && target.type === 'package' && r.payload['always_allowed'] !== false) {
-      if (!matchingWhitelistRule || r.priority < matchingWhitelistRule.priority) {
-        matchingWhitelistRule = r;
+    const labelStr =
+      (typeof r.payload['label'] === 'string' && r.payload['label'].trim()) ||
+      (typeof r.payload['reason'] === 'string' && r.payload['reason'].trim()) ||
+      '';
+
+    if (r.rule_type === 'allowlist') {
+      if (active) {
+        activeAccess.push({
+          isBlock: false,
+          bypassQuotas: r.payload['bypass_quotas'] !== false,
+          decision: 'ALLOW',
+          priority: r.priority,
+          scope: target.type,
+          ruleId,
+          ruleType: 'allowlist',
+          reason: labelStr || 'allowlisted',
+          endSec,
+        });
+      } else if (nextStartSec > 0) {
+        inactiveAccess.push({
+          isBlock: false,
+          bypassQuotas: r.payload['bypass_quotas'] !== false,
+          priority: r.priority,
+          nextStartSec,
+        });
       }
-    } else if (r.rule_type === 'app_block' && target.type !== 'global') {
+    } else {
       const action = normalizeAction(r.payload['action'], 'HARD_BLOCK');
       const decision: EnforcementDecisionKind = action === 'SOFT_BLOCK' ? 'SOFT_BLOCK' : 'HARD_BLOCK';
-      appBlockCandidates.push({
-        decision,
-        scope: target.type,
-        priority: r.priority,
-        ruleId,
-        ruleType: 'app_block',
-        reason: typeof r.payload['reason'] === 'string' && r.payload['reason'].trim() ? r.payload['reason'].trim() : 'app_blocked',
-        remainingSec: 0,
-        warnThresholdSec: 0,
-      });
+      if (active) {
+        activeAccess.push({
+          isBlock: true,
+          bypassQuotas: false,
+          decision,
+          priority: r.priority,
+          scope: target.type,
+          ruleId,
+          ruleType: 'blocklist',
+          reason: labelStr || 'blocklisted',
+          endSec,
+        });
+      } else if (nextStartSec > 0) {
+        inactiveAccess.push({ isBlock: true, bypassQuotas: false, priority: r.priority, nextStartSec });
+      }
     }
   }
-  const bestAppBlock = pickBestCandidate(appBlockCandidates);
+
+  const accessWinner = pickBestAccessCandidate(activeAccess);
+  const hasWinningHardBlock = Boolean(accessWinner && accessWinner.isBlock && accessWinner.decision === 'HARD_BLOCK');
 
   // Tier 2: Active TemporaryGrant (server grants + local offline unlock grants).
   const allGrants: TemporaryGrant[] = [
@@ -566,7 +994,7 @@ export function evaluateAppUsagePolicy(
   for (const g of allGrants) {
     const expMs = Date.parse(g.expires_at);
     if (Number.isNaN(expMs) || expMs <= adjustedUtcMs) continue;
-    if (!grantMatchesApp(g, pkg, category, groupMap)) continue;
+    if (!grantMatchesApp(g, pkg, groupMap)) continue;
     const remSec = Math.max(1, Math.ceil((expMs - adjustedUtcMs) / 1000));
     if (g.override_hard_block) {
       if (!bestOverrideGrant || remSec > bestOverrideGrant.remSec) {
@@ -590,7 +1018,7 @@ export function evaluateAppUsagePolicy(
       matchedGrantId: bestOverrideGrant.grant.grant_id || bestOverrideGrant.grant.id,
     };
   }
-  if (bestNormalGrant && (!bestAppBlock || matchingWhitelistRule)) {
+  if (bestNormalGrant && !hasWinningHardBlock) {
     return {
       decision: 'ALLOW',
       tier: 2,
@@ -604,95 +1032,59 @@ export function evaluateAppUsagePolicy(
     };
   }
 
-  // Tier 3: Explicit package whitelist rule.
-  if (matchingWhitelistRule) {
-    return {
-      decision: 'ALLOW',
-      tier: 3,
-      ruleId: matchingWhitelistRule.rule_id || matchingWhitelistRule.id,
-      ruleType: 'whitelist',
-      reason: 'whitelisted',
-      remainingSec: -1,
-      warnThresholdSec: 0,
-      nextDeadlineSec: -1,
-    };
-  }
-
-  // Tier 4: Explicit app_block rule.
-  if (bestAppBlock) {
-    return {
-      decision: bestAppBlock.decision,
-      tier: 4,
-      ruleId: bestAppBlock.ruleId,
-      ruleType: 'app_block',
-      reason: bestAppBlock.reason,
-      remainingSec: 0,
-      warnThresholdSec: 0,
-      nextDeadlineSec: -1,
-    };
-  }
-
-  // Tier 5: Active schedule_block (supports overnight wrap e.g. 22:00-07:00).
   let minNextDeadlineSec = -1;
-  const scheduleCandidates: Candidate[] = [];
-  for (const r of rules) {
-    if (r.rule_type !== 'schedule_block') continue;
-    const target = parseRuleTarget(r.payload);
-    if (!target || !targetMatchesApp(target, pkg, category, groupMap)) continue;
-    const daysRaw = r.payload['days_of_week'];
-    if (!Array.isArray(daysRaw)) continue;
-    const days = daysRaw.filter((d): d is number => typeof d === 'number' && d >= 1 && d <= 7);
-    const startMin = parseHHMM(r.payload['start_local_time'], false);
-    const endMin = parseHHMM(r.payload['end_local_time'], true);
-    if (startMin === null || endMin === null || startMin === endMin) continue;
 
-    let active = false;
-    if (startMin < endMin) {
-      active = days.includes(todayISO) && nowMin >= startMin && nowMin < endMin;
-    } else {
-      // Overnight wrap: active after startMin on todayISO OR before endMin carried over from prevISO.
-      active =
-        (nowMin >= startMin && days.includes(todayISO)) ||
-        (nowMin < endMin && days.includes(prevISO));
-    }
-
-    if (active) {
-      const action = normalizeAction(r.payload['action'], 'HARD_BLOCK');
-      const decision: EnforcementDecisionKind = action === 'SOFT_BLOCK' ? 'SOFT_BLOCK' : 'HARD_BLOCK';
-      const label = typeof r.payload['label'] === 'string' && r.payload['label'].trim() ? r.payload['label'].trim() : 'schedule_block_active';
-      scheduleCandidates.push({
-        decision,
-        scope: target.type,
-        priority: r.priority,
-        ruleId: r.rule_id || r.id,
-        ruleType: 'schedule_block',
-        reason: label,
+  // Tier 3: Winning Allowlist / Blocklist (higher priority wins; equal priority favors blocklist).
+  if (accessWinner) {
+    if (accessWinner.isBlock) {
+      let blockDeadline = accessWinner.endSec;
+      for (const inact of inactiveAccess) {
+        if (!inact.isBlock && inact.priority > accessWinner.priority) {
+          blockDeadline = foldMinPositive(blockDeadline, inact.nextStartSec);
+        }
+      }
+      return {
+        decision: accessWinner.decision,
+        tier: 3,
+        ruleId: accessWinner.ruleId,
+        ruleType: 'blocklist',
+        reason: accessWinner.reason,
         remainingSec: 0,
         warnThresholdSec: 0,
-      });
-    } else {
-      const secsToStart = secondsUntilNextScheduleStart(days, startMin, todayISO, nowSecOfDay);
-      minNextDeadlineSec = foldMinPositive(minNextDeadlineSec, secsToStart);
+        nextDeadlineSec: blockDeadline,
+      };
+    }
+
+    let allowDeadline = accessWinner.endSec;
+    for (const inact of inactiveAccess) {
+      if (inact.isBlock && inact.priority >= accessWinner.priority) {
+        allowDeadline = foldMinPositive(allowDeadline, inact.nextStartSec);
+      }
+    }
+    if (accessWinner.bypassQuotas) {
+      return {
+        decision: 'ALLOW',
+        tier: 3,
+        ruleId: accessWinner.ruleId,
+        ruleType: 'allowlist',
+        reason: accessWinner.reason,
+        remainingSec: -1,
+        warnThresholdSec: 0,
+        nextDeadlineSec: allowDeadline,
+      };
+    }
+    minNextDeadlineSec = foldMinPositive(minNextDeadlineSec, allowDeadline);
+  } else {
+    for (const inact of inactiveAccess) {
+      if (inact.isBlock) {
+        minNextDeadlineSec = foldMinPositive(minNextDeadlineSec, inact.nextStartSec);
+      }
     }
   }
-  const bestSchedule = pickBestCandidate(scheduleCandidates);
-  if (bestSchedule) {
-    return {
-      decision: bestSchedule.decision,
-      tier: 5,
-      ruleId: bestSchedule.ruleId,
-      ruleType: 'schedule_block',
-      reason: bestSchedule.reason,
-      remainingSec: 0,
-      warnThresholdSec: 0,
-      nextDeadlineSec: -1,
-    };
-  }
 
-  // Tier 6 & Tier 7 & Tier 8: daily_quota, session_limit (+ cooldown), and warn thresholds.
+  // Tier 4 & Tier 5 & Tier 6: daily_quota, session_limit (+ cooldown), and warn thresholds.
   const usedByPkg = input.usedTodayByPackageSec ?? {};
   const usedTotal = input.usedTodayTotalSec ?? 0;
-  const appCatByPkg = input.appCategoryByPackage ?? {};
   const continuousSec = input.continuousSessionSec ?? 0;
   const cooldowns = input.cooldownUntilByRuleMs ?? {};
   const firedWarnings = input.firedWarnings ?? {};
@@ -701,24 +1093,33 @@ export function evaluateAppUsagePolicy(
   const dailyWarnCandidates: Candidate[] = [];
   const sessionBlockCandidates: Candidate[] = [];
   const sessionWarnCandidates: Candidate[] = [];
-  const tier8Candidates: Candidate[] = [];
+  const tier6Candidates: Candidate[] = [];
   let minRemainingSec = -1;
 
   for (const r of rules) {
     if (r.rule_type === 'daily_quota') {
       const target = parseRuleTarget(r.payload);
-      if (!target || !targetMatchesApp(target, pkg, category, groupMap)) continue;
-      const weekday = toNumber(r.payload['weekday_limit_sec']);
-      const weekend = toNumber(r.payload['weekend_limit_sec']);
-      const fallbackLimit = toNumber(r.payload['daily_limit_sec']) ?? toNumber(r.payload['limit_sec']);
-      const effWeekday = weekday ?? weekend ?? fallbackLimit;
-      const effWeekend = weekend ?? weekday ?? fallbackLimit;
-      if (effWeekday === null || effWeekend === null) continue;
-      if (effWeekday < 0 || effWeekday > 86400 || effWeekend < 0 || effWeekend > 86400) continue;
-      if (effWeekday === 0 && effWeekend === 0) continue;
-      const limitSec = isWeekend ? effWeekend : effWeekday;
+      if (!target || !targetMatchesApp(target, pkg, groupMap)) continue;
+      const quotaMode = parseQuotaMode(r.payload['quota_mode']);
+      const days = parseOptionalDaysOfWeek(r.payload);
+      const dr = parseEffectiveDateRange(r.payload);
+      if (!quotaMode || !days || !dr) continue;
 
-      const usedSec = computeUsedTodayForTarget(target, pkg, usedByPkg, usedTotal, appCatByPkg, groupMap);
+      if (!isDateInRange(todayDate, dr) || !days.includes(todayISO)) {
+        minNextDeadlineSec = foldMinPositive(
+          minNextDeadlineSec,
+          secondsUntilNextDayActive(dr, days, todayFloorMs, todayDate, nowSecOfDay),
+        );
+        continue;
+      }
+
+      const limits = resolveDailyQuotaLimits(r.payload);
+      if (!limits) continue;
+      const thresholds = parseThresholds(r.payload['warn_thresholds_sec']);
+      if (thresholds === null) continue;
+      const limitSec = isWeekend ? limits.weekendSec : limits.weekdaySec;
+
+      const usedSec = computeUsedTodayForTarget(target, quotaMode, pkg, usedByPkg, usedTotal, groupMap);
       const remSec = Math.max(0, Math.floor(limitSec - usedSec));
       const ruleId = r.rule_id || r.id;
       const action = normalizeAction(r.payload['action'], 'HARD_BLOCK');
@@ -740,13 +1141,11 @@ export function evaluateAppUsagePolicy(
         minRemainingSec = foldMinPositive(minRemainingSec, remSec);
         minNextDeadlineSec = foldMinPositive(minNextDeadlineSec, remSec);
 
-        // Tier 8 thresholds (sorted ascending; tightest crossed threshold only; never fire backward).
-        const thresholds = parseThresholds(r.payload['warn_thresholds_sec']);
         for (const w of thresholds) {
           if (remSec <= w) {
             const key = `${ruleId}:${w}`;
             if (!firedWarnings[key]) {
-              tier8Candidates.push({
+              tier6Candidates.push({
                 decision: 'WARN',
                 scope: target.type,
                 priority: r.priority,
@@ -766,9 +1165,26 @@ export function evaluateAppUsagePolicy(
       }
     } else if (r.rule_type === 'session_limit') {
       const target = parseRuleTarget(r.payload);
-      if (!target || !targetMatchesApp(target, pkg, category, groupMap)) continue;
+      if (!target || !targetMatchesApp(target, pkg, groupMap)) continue;
+      const days = parseOptionalDaysOfWeek(r.payload);
+      const dr = parseEffectiveDateRange(r.payload);
+      if (!days || !dr) continue;
+
+      if (!isDateInRange(todayDate, dr) || !days.includes(todayISO)) {
+        minNextDeadlineSec = foldMinPositive(
+          minNextDeadlineSec,
+          secondsUntilNextDayActive(dr, days, todayFloorMs, todayDate, nowSecOfDay),
+        );
+        continue;
+      }
+
       const maxCont = toNumber(r.payload['max_continuous_sec']);
-      if (maxCont === null || maxCont <= 0) continue;
+      if (maxCont === null || maxCont <= 0 || maxCont > 86400) continue;
+      const rawCooldown = r.payload['cooldown_sec'];
+      const cooldownSec = rawCooldown === undefined || rawCooldown === null ? 0 : toNumber(rawCooldown);
+      if (cooldownSec === null || cooldownSec < 0 || cooldownSec > 86400) continue;
+      const thresholds = parseThresholds(r.payload['warn_thresholds_sec']);
+      if (thresholds === null) continue;
       const ruleId = r.rule_id || r.id;
       const action = normalizeAction(r.payload['action'], 'HARD_BLOCK');
 
@@ -784,6 +1200,7 @@ export function evaluateAppUsagePolicy(
           reason: 'session_cooldown',
           remainingSec: 0,
           warnThresholdSec: 0,
+          cooldownSec: cooldownRem,
         };
         minNextDeadlineSec = foldMinPositive(minNextDeadlineSec, cooldownRem);
         if (action === 'WARN') sessionWarnCandidates.push(cand);
@@ -802,18 +1219,19 @@ export function evaluateAppUsagePolicy(
           reason: 'session_limit_exhausted',
           remainingSec: 0,
           warnThresholdSec: 0,
+          cooldownSec: Math.floor(cooldownSec),
         };
         if (action === 'WARN') sessionWarnCandidates.push(cand);
         else sessionBlockCandidates.push(cand);
       } else {
         minRemainingSec = foldMinPositive(minRemainingSec, remSec);
         minNextDeadlineSec = foldMinPositive(minNextDeadlineSec, remSec);
-        const thresholds = parseThresholds(r.payload['warn_thresholds_sec']);
+
         for (const w of thresholds) {
           if (remSec <= w) {
             const key = `${ruleId}:${w}`;
             if (!firedWarnings[key]) {
-              tier8Candidates.push({
+              tier6Candidates.push({
                 decision: 'WARN',
                 scope: target.type,
                 priority: r.priority,
@@ -834,102 +1252,101 @@ export function evaluateAppUsagePolicy(
     }
   }
 
-  // Tier 6 blocks win over Tier 7.
+  const foldUpcomingBypassAllow = (curDeadline: number): number => {
+    let next = curDeadline;
+    for (const inact of inactiveAccess) {
+      if (!inact.isBlock && inact.bypassQuotas && (!accessWinner || inact.priority > accessWinner.priority)) {
+        next = foldMinPositive(next, inact.nextStartSec);
+      }
+    }
+    return next;
+  };
+
   const bestDailyBlock = pickBestCandidate(dailyBlockCandidates);
   if (bestDailyBlock) {
     return {
       decision: bestDailyBlock.decision,
-      tier: 6,
+      tier: 4,
       ruleId: bestDailyBlock.ruleId,
       ruleType: 'daily_quota',
       reason: bestDailyBlock.reason,
       remainingSec: 0,
       warnThresholdSec: 0,
-      nextDeadlineSec: -1,
+      nextDeadlineSec: foldUpcomingBypassAllow(secUntilMidnight),
     };
   }
 
-  // Tier 7 blocks win over Tier 6 warn-only.
   const bestSessionBlock = pickBestCandidate(sessionBlockCandidates);
   if (bestSessionBlock) {
+    const cd = bestSessionBlock.cooldownSec ?? 0;
+    const baseDeadline = cd > 0 ? cd : minNextDeadlineSec;
     return {
       decision: bestSessionBlock.decision,
-      tier: 7,
+      tier: 5,
       ruleId: bestSessionBlock.ruleId,
       ruleType: 'session_limit',
       reason: bestSessionBlock.reason,
       remainingSec: 0,
       warnThresholdSec: 0,
-      nextDeadlineSec: minNextDeadlineSec,
+      nextDeadlineSec: foldUpcomingBypassAllow(baseDeadline),
+      cooldownSec: cd,
     };
   }
 
-  // Warn-only exhausted daily_quota / session_limit: preserve tighter minNextDeadlineSec (BE-02 parity).
-  const secUntilMidnight = Math.max(1, 86400 - nowSecOfDay);
   const bestDailyWarn = pickBestCandidate(dailyWarnCandidates);
   if (bestDailyWarn) {
-    const nextDl =
-      minNextDeadlineSec > 0 && minNextDeadlineSec < secUntilMidnight
-        ? minNextDeadlineSec
-        : secUntilMidnight;
     return {
       decision: 'WARN',
-      tier: 6,
+      tier: 4,
       ruleId: bestDailyWarn.ruleId,
       ruleType: 'daily_quota',
       reason: bestDailyWarn.reason,
       remainingSec: 0,
       warnThresholdSec: 0,
-      nextDeadlineSec: nextDl,
+      nextDeadlineSec: foldMinPositive(secUntilMidnight, minNextDeadlineSec),
     };
   }
+
   const bestSessionWarn = pickBestCandidate(sessionWarnCandidates);
   if (bestSessionWarn) {
+    const cd = bestSessionWarn.cooldownSec ?? 0;
     return {
       decision: 'WARN',
-      tier: 7,
+      tier: 5,
       ruleId: bestSessionWarn.ruleId,
       ruleType: 'session_limit',
       reason: bestSessionWarn.reason,
       remainingSec: 0,
       warnThresholdSec: 0,
-      nextDeadlineSec: minNextDeadlineSec,
+      nextDeadlineSec: foldMinPositive(minNextDeadlineSec, cd),
+      cooldownSec: cd,
     };
   }
 
-  // Tier 8: Warning threshold crossed — smallest warnThresholdSec, then smallest remainingSec, then ruleId
-  // (exact 3-way parity with Go evaluator.go:523-534 & Kotlin PolicyEvaluator.kt:1189-1200).
-  let bestTier8: Candidate | null = null;
-  for (const cand of tier8Candidates) {
-    if (
-      !bestTier8 ||
-      cand.warnThresholdSec < bestTier8.warnThresholdSec ||
-      (cand.warnThresholdSec === bestTier8.warnThresholdSec && cand.remainingSec < bestTier8.remainingSec) ||
-      (cand.warnThresholdSec === bestTier8.warnThresholdSec &&
-        cand.remainingSec === bestTier8.remainingSec &&
-        cand.ruleId < bestTier8.ruleId)
-    ) {
-      bestTier8 = cand;
-    }
-  }
-  if (bestTier8) {
+  if (tier6Candidates.length > 0) {
+    const sorted = [...tier6Candidates].sort((a, b) => {
+      if (a.warnThresholdSec !== b.warnThresholdSec) return a.warnThresholdSec - b.warnThresholdSec;
+      if (a.remainingSec !== b.remainingSec) return a.remainingSec - b.remainingSec;
+      return compareRuleId(a.ruleId, b.ruleId);
+    });
+    const w = sorted[0]!;
     return {
       decision: 'WARN',
-      tier: 8,
-      ruleId: bestTier8.ruleId,
-      ruleType: bestTier8.ruleType,
-      reason: bestTier8.reason,
-      remainingSec: bestTier8.remainingSec,
-      warnThresholdSec: bestTier8.warnThresholdSec,
+      tier: 6,
+      ruleId: w.ruleId,
+      ruleType: w.ruleType,
+      reason: w.reason,
+      remainingSec: minRemainingSec,
+      warnThresholdSec: w.warnThresholdSec,
       nextDeadlineSec: minNextDeadlineSec,
-      warningKey: bestTier8.warningKey,
+      warningKey: w.warningKey,
     };
   }
 
-  // Tier 9: Default ALLOW.
+  // Tier 7: Default ALLOW
   return {
     decision: 'ALLOW',
-    tier: 9,
+    tier: 7,
     ruleId: '',
     ruleType: '',
     reason: 'allowed',

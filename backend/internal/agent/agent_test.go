@@ -278,7 +278,7 @@ func TestAgentZeroStandbyNetworkThroughCountingProxy(t *testing.T) {
 
 	// Guardian adds a rule while device is STANDBY -> server MUST queue silently (0 bytes pushed!)
 	if code := h.doJSON(t, h.httpSrv.URL, "POST", "/api/v1/devices/"+pairRes.DeviceID+"/policy/rules", h.adminJWT, map[string]any{
-		"module_id": "app_usage", "rule_type": "app_block", "schema_version": 1, "enabled": true, "priority": 10,
+		"module_id": "app_usage", "rule_type": "blocklist", "schema_version": 1, "enabled": true, "priority": 100,
 		"payload": map[string]any{"package_id": "com.game.blocked", "action": "hard_block"},
 	}, nil); code != http.StatusCreated {
 		t.Fatalf("create rule during standby failed: %d", code)
@@ -859,7 +859,7 @@ func TestAgentLiveAppGroupMutationsAndStandbyZeroBytes(t *testing.T) {
 		t.Fatalf("POST BlockGroup failed: %d", code)
 	}
 	if code := h.doJSON(t, h.httpSrv.URL, "POST", "/api/v1/devices/"+pairRes.DeviceID+"/policy/rules", h.adminJWT, map[string]any{
-		"module_id": "app_usage", "rule_type": "app_block", "schema_version": 1, "enabled": true, "priority": 10,
+		"module_id": "app_usage", "rule_type": "blocklist", "schema_version": 1, "enabled": true, "priority": 100,
 		"payload": map[string]any{
 			"target": map[string]any{"type": "app_group", "value": agBlock.ID},
 			"action": "hard_block",
@@ -950,7 +950,7 @@ func TestAgentLiveWSPolicyEnforcementAndUnblockRefresh(t *testing.T) {
 		PolicyVersion int64 `json:"policy_version"`
 	}
 	if code := h.doJSON(t, h.httpSrv.URL, "POST", "/api/v1/devices/"+pairRes.DeviceID+"/policy/rules", h.adminJWT, map[string]any{
-		"module_id": "app_usage", "rule_type": "app_block", "schema_version": 1, "enabled": true, "priority": 10,
+		"module_id": "app_usage", "rule_type": "blocklist", "schema_version": 1, "enabled": true, "priority": 100,
 		"payload": map[string]any{"package_id": "com.live.fg", "action": "hard_block", "reason": "live_block_test"},
 	}, &ruleResp); code != http.StatusCreated {
 		t.Fatalf("create live app_block failed: %d", code)
@@ -1011,7 +1011,7 @@ func TestAgentLiveWSPolicyEnforcementAndUnblockRefresh(t *testing.T) {
 		PolicyVersion int64 `json:"policy_version"`
 	}
 	if code := h.doJSON(t, h.httpSrv.URL, "POST", "/api/v1/devices/"+pairRes.DeviceID+"/policy/rules", h.adminJWT, map[string]any{
-		"module_id": "app_usage", "rule_type": "app_block", "schema_version": 1, "enabled": true, "priority": 20,
+		"module_id": "app_usage", "rule_type": "blocklist", "schema_version": 1, "enabled": true, "priority": 100,
 		"payload": map[string]any{"package_id": "com.other.unrelated", "action": "hard_block"},
 	}, &unrelatedRuleResp); code != http.StatusCreated {
 		t.Fatalf("create unrelated rule failed: %d", code)
@@ -1079,7 +1079,7 @@ func TestAgentWakeSingleBatchFlushNoDedupAndStandbyHardBlockNoBlockedBump(t *tes
 		PolicyVersion int64 `json:"policy_version"`
 	}
 	h.doJSON(t, h.httpSrv.URL, "POST", "/api/v1/devices/"+pairRes.DeviceID+"/policy/rules", h.adminJWT, map[string]any{
-		"module_id": "app_usage", "rule_type": "app_block", "schema_version": 1, "enabled": true, "priority": 10,
+		"module_id": "app_usage", "rule_type": "blocklist", "schema_version": 1, "enabled": true, "priority": 100,
 		"payload": map[string]any{"package_id": "com.blocked.standby", "action": "hard_block"},
 	}, &ruleResp)
 	waitForPolicyVersion(t, h, ctrl.URL, ruleResp.PolicyVersion)
@@ -1573,15 +1573,19 @@ func TestAgentAppGroupTargetedGrantWithoutAppGroupRule(t *testing.T) {
 	}
 	h.doJSON(t, ctrl.URL, "POST", "/control/pair", "", map[string]any{"pairing_code": h.createPairCode(t)}, &pairRes)
 
-	// Install ONLY a category app_block on "games" (ZERO app_group rules in PolicyBundle.Rules!).
+	// Install ONLY a multi-package blocklist (ZERO app_group rules in PolicyBundle.Rules!).
 	var ruleResp struct {
 		PolicyVersion int64 `json:"policy_version"`
 	}
 	if code := h.doJSON(t, h.httpSrv.URL, "POST", "/api/v1/devices/"+pairRes.DeviceID+"/policy/rules", h.adminJWT, map[string]any{
-		"module_id": "app_usage", "rule_type": "app_block", "schema_version": 1, "enabled": true, "priority": 10,
-		"payload": map[string]any{"category": "games", "action": "hard_block", "reason": "games_blocked"},
+		"module_id": "app_usage", "rule_type": "blocklist", "schema_version": 1, "enabled": true, "priority": 100,
+		"payload": map[string]any{
+			"target": map[string]any{"type": "packages", "packages": []string{"com.aggrant.game", "com.other.game"}},
+			"action": "hard_block",
+			"label":  "games_blocked",
+		},
 	}, &ruleResp); code != http.StatusCreated {
-		t.Fatalf("create category app_block failed: %d", code)
+		t.Fatalf("create multi-package blocklist failed: %d", code)
 	}
 	waitForPolicyVersion(t, h, ctrl.URL, ruleResp.PolicyVersion)
 
@@ -1681,7 +1685,7 @@ func TestOfflineUnlockHonorsVirtualTickAndIgnoresClockSkew(t *testing.T) {
 		}
 		if code := h.doJSON(t, h.httpSrv.URL, "POST", "/api/v1/devices/"+pairRes.DeviceID+"/policy/rules", h.adminJWT, map[string]any{
 			"module_id": "app_usage",
-			"rule_type": "app_block",
+			"rule_type": "blocklist",
 			"payload":   map[string]any{"package_id": pkg, "action": "hard_block"},
 		}, &rResp); code != http.StatusCreated {
 			t.Fatalf("create app_block for %s failed: %d", pkg, code)
@@ -2027,15 +2031,15 @@ func TestAutonomousQuotaTimerWarnDoesNotClobberHardBlock(t *testing.T) {
 		t.Fatalf("expected initial ALLOW, got %+v", sw)
 	}
 
-	// Wait up to 2.2s for autonomous Tier 7 WARN (verifying NextDeadlineSec > 0 was folded).
+	// Wait up to 2.2s for autonomous Tier 5 WARN (verifying NextDeadlineSec > 0 was folded).
 	sawWarn := false
 	warnDeadline := time.Now().Add(2200 * time.Millisecond)
 	for time.Now().Before(warnDeadline) {
 		var st agent.StatusSnapshot
 		h.doJSON(t, ctrl.URL, "GET", "/control/status", "", nil, &st)
-		if st.LastDecision != nil && st.LastDecision.Decision == eval.DecisionWarn && st.LastDecision.Tier == 7 {
+		if st.LastDecision != nil && st.LastDecision.Decision == eval.DecisionWarn && st.LastDecision.Tier == 5 {
 			if st.LastDecision.NextDeadlineSec <= 0 {
-				t.Fatalf("Tier 7 WARN clobbered NextDeadlineSec to %d (want >0)", st.LastDecision.NextDeadlineSec)
+				t.Fatalf("Tier 5 WARN clobbered NextDeadlineSec to %d (want >0)", st.LastDecision.NextDeadlineSec)
 			}
 			sawWarn = true
 			break
@@ -2043,16 +2047,16 @@ func TestAutonomousQuotaTimerWarnDoesNotClobberHardBlock(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	if !sawWarn {
-		t.Fatal("autonomous quotaTimer did not fire Tier 7 WARN within 2.2s")
+		t.Fatal("autonomous quotaTimer did not fire Tier 5 WARN within 2.2s")
 	}
 
-	// Wait up to 3.5s more (zero /control/tick!) for autonomous Tier 6 HARD_BLOCK!
+	// Wait up to 3.5s more (zero /control/tick!) for autonomous Tier 4 HARD_BLOCK!
 	sawHardBlock := false
 	blockDeadline := time.Now().Add(3500 * time.Millisecond)
 	for time.Now().Before(blockDeadline) {
 		var st agent.StatusSnapshot
 		h.doJSON(t, ctrl.URL, "GET", "/control/status", "", nil, &st)
-		if st.LastDecision != nil && st.LastDecision.Decision == eval.DecisionHardBlock && st.LastDecision.Tier == 6 {
+		if st.LastDecision != nil && st.LastDecision.Decision == eval.DecisionHardBlock && st.LastDecision.Tier == 4 {
 			sawHardBlock = true
 			break
 		}
@@ -2061,7 +2065,7 @@ func TestAutonomousQuotaTimerWarnDoesNotClobberHardBlock(t *testing.T) {
 	if !sawHardBlock {
 		var st agent.StatusSnapshot
 		h.doJSON(t, ctrl.URL, "GET", "/control/status", "", nil, &st)
-		t.Fatalf("autonomous quotaTimer never escalated to Tier 6 HARD_BLOCK; last_decision=%+v", st.LastDecision)
+		t.Fatalf("autonomous quotaTimer never escalated to Tier 4 HARD_BLOCK; last_decision=%+v", st.LastDecision)
 	}
 }
 

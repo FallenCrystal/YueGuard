@@ -315,18 +315,29 @@ func TestAppUsageRoutesPolicyTelemetryAnalyticsAndUnlockFlow(t *testing.T) {
 		t.Fatalf("update app group failed: %d %+v", code, ag)
 	}
 
-	// 3. Policy Rules Validation & 409 Conflict (POST & PUT, pure in-memory)
+	// 3. Policy Rules Validation & Priority Coexistence (POST & PUT)
 	rulesPath := "/api/v1/devices/" + env.deviceID + "/policy/rules"
-	// Malformed rule -> 400
+	// Removed category target -> 400
+	if code := env.doJSON(t, "POST", rulesPath, env.adminJWT, map[string]any{
+		"module_id":      "app_usage",
+		"rule_type":      "blocklist",
+		"schema_version": 1,
+		"enabled":        true,
+		"priority":       100,
+		"payload":        map[string]any{"target": map[string]any{"type": "category", "value": "games"}, "action": "hard_block"},
+	}, nil); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for category target, got %d", code)
+	}
+	// Removed legacy rule_type -> 400
 	if code := env.doJSON(t, "POST", rulesPath, env.adminJWT, map[string]any{
 		"module_id":      "app_usage",
 		"rule_type":      "app_block",
 		"schema_version": 1,
 		"enabled":        true,
-		"priority":       10,
-		"payload":        map[string]any{"target": "*", "action": "hard_block"},
+		"priority":       100,
+		"payload":        map[string]any{"package_id": "com.game.blocked", "action": "hard_block"},
 	}, nil); code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for global app_block, got %d", code)
+		t.Fatalf("expected 400 for legacy app_block, got %d", code)
 	}
 	// Create daily_quota on Games app_group
 	var quotaResp struct {
@@ -337,9 +348,10 @@ func TestAppUsageRoutesPolicyTelemetryAnalyticsAndUnlockFlow(t *testing.T) {
 		"rule_type":      "daily_quota",
 		"schema_version": 1,
 		"enabled":        true,
-		"priority":       20,
+		"priority":       100,
 		"payload": map[string]any{
 			"target":              map[string]any{"type": "app_group", "value": ag.ID},
+			"quota_mode":          "shared",
 			"weekday_limit_sec":   3600,
 			"weekend_limit_sec":   7200,
 			"warn_thresholds_sec": []int{300, 60},
@@ -348,54 +360,60 @@ func TestAppUsageRoutesPolicyTelemetryAnalyticsAndUnlockFlow(t *testing.T) {
 	}, &quotaResp); code != http.StatusCreated {
 		t.Fatalf("create daily_quota failed: %d", code)
 	}
-	// Create app_block for com.game.blocked
+	// Create blocklist for com.game.blocked (priority 100)
 	var blockResp struct {
 		Rule protocol.PolicyRule `json:"rule"`
 	}
 	if code := env.doJSON(t, "POST", rulesPath, env.adminJWT, map[string]any{
 		"module_id":      "app_usage",
-		"rule_type":      "app_block",
+		"rule_type":      "blocklist",
 		"schema_version": 1,
 		"enabled":        true,
-		"priority":       10,
-		"payload":        map[string]any{"package_id": "com.game.blocked", "action": "hard_block"},
+		"priority":       100,
+		"payload": map[string]any{
+			"target": map[string]any{"type": "packages", "packages": []string{"com.game.blocked"}},
+			"action": "hard_block",
+		},
 	}, &blockResp); code != http.StatusCreated {
-		t.Fatalf("create app_block failed: %d", code)
+		t.Fatalf("create blocklist failed: %d", code)
 	}
-	// Conflicting whitelist for com.game.blocked -> 409 CONFLICT
-	if code := env.doJSON(t, "POST", rulesPath, env.adminJWT, map[string]any{
-		"module_id":      "app_usage",
-		"rule_type":      "whitelist",
-		"schema_version": 1,
-		"enabled":        true,
-		"priority":       10,
-		"payload":        map[string]any{"package_id": "com.game.blocked"},
-	}, nil); code != http.StatusConflict {
-		t.Fatalf("expected 409 conflicting whitelist, got %d", code)
-	}
-	// Create DISABLED whitelist -> 201, then attempt to enable via PUT -> 409 CONFLICT!
-	var wlResp struct {
+	// Higher-priority temporary allowlist on the same package coexists (201, resolved by priority)
+	var alResp struct {
 		Rule protocol.PolicyRule `json:"rule"`
 	}
 	if code := env.doJSON(t, "POST", rulesPath, env.adminJWT, map[string]any{
 		"module_id":      "app_usage",
-		"rule_type":      "whitelist",
-		"schema_version": 1,
-		"enabled":        false,
-		"priority":       10,
-		"payload":        map[string]any{"package_id": "com.game.blocked"},
-	}, &wlResp); code != http.StatusCreated {
-		t.Fatalf("create disabled whitelist failed: %d", code)
-	}
-	if code := env.doJSON(t, "PUT", rulesPath+"/"+wlResp.Rule.ID, env.adminJWT, map[string]any{
-		"module_id":      "app_usage",
-		"rule_type":      "whitelist",
+		"rule_type":      "allowlist",
 		"schema_version": 1,
 		"enabled":        true,
-		"priority":       10,
-		"payload":        map[string]any{"package_id": "com.game.blocked"},
-	}, nil); code != http.StatusConflict {
-		t.Fatalf("expected 409 re-enabling conflicting whitelist via PUT, got %d", code)
+		"priority":       200,
+		"payload": map[string]any{
+			"target":           map[string]any{"type": "packages", "packages": []string{"com.game.blocked"}},
+			"days_of_week":     []int{6, 7},
+			"start_local_time": "14:00",
+			"end_local_time":   "16:00",
+			"effective_from":   "2026-06-15",
+			"effective_to":     "2026-06-30",
+			"bypass_quotas":    false,
+		},
+	}, &alResp); code != http.StatusCreated {
+		t.Fatalf("create coexisting allowlist failed: %d", code)
+	}
+	// Edit allowlist via PUT
+	if code := env.doJSON(t, "PUT", rulesPath+"/"+alResp.Rule.ID, env.adminJWT, map[string]any{
+		"module_id":      "app_usage",
+		"rule_type":      "allowlist",
+		"schema_version": 1,
+		"enabled":        false,
+		"priority":       250,
+		"payload": map[string]any{
+			"target":           map[string]any{"type": "packages", "packages": []string{"com.game.blocked", "com.game.extra"}},
+			"days_of_week":     []int{6, 7},
+			"start_local_time": "15:00",
+			"end_local_time":   "17:00",
+		},
+	}, nil); code != http.StatusOK {
+		t.Fatalf("edit allowlist via PUT failed: %d", code)
 	}
 
 	// 4. Telemetry Ingestion (midnight-splitting + alerts + tamper.auth_failed + usage.updated WS!)
@@ -542,7 +560,7 @@ func TestAppUsageRoutesPolicyTelemetryAnalyticsAndUnlockFlow(t *testing.T) {
 	if len(daily16.HourlyMs) != 24 || daily16.HourlyMs[0] != 900000 {
 		t.Fatalf("unexpected hourly_ms[0]: %v", daily16.HourlyMs)
 	}
-	if len(daily16.ByApp) != 1 || daily16.ByApp[0].Category != "games" || daily16.ByApp[0].DailyLimitSec == nil || *daily16.ByApp[0].DailyLimitSec != 3600 || daily16.ByApp[0].UtilizationPct != 25.0 {
+	if len(daily16.ByApp) != 1 || daily16.ByApp[0].Category != "games" || daily16.ByApp[0].DailyLimitSec == nil || *daily16.ByApp[0].DailyLimitSec != 3600 || daily16.ByApp[0].DailyLimitMode == "" || daily16.ByApp[0].UtilizationPct != 25.0 {
 		t.Fatalf("unexpected by_app: %+v", daily16.ByApp)
 	}
 

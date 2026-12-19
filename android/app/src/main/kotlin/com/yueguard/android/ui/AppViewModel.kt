@@ -12,6 +12,8 @@ import com.yueguard.android.net.AlertClearedPayload
 import com.yueguard.android.net.AlertEnvelope
 import com.yueguard.android.net.ApiException
 import com.yueguard.android.net.CreatePolicyRuleRequest
+import com.yueguard.android.net.PolicyRule
+import com.yueguard.android.net.UpdatePolicyRuleRequest
 import com.yueguard.android.net.DeviceSummary
 import com.yueguard.android.net.GroupDto
 import com.yueguard.android.net.GuardianWsSession
@@ -1175,13 +1177,42 @@ class AppViewModel(
         scope.launch {
             runCatching { withGuardianAuth { tok -> client.createPolicyRule(tok, deviceId, request) } }
                 .onSuccess {
-                    _state.update { it.copy(statusMessage = "规则已保存", errorMessage = null) }
+                    _state.update { it.copy(statusMessage = "规则已创建", errorMessage = null) }
                     loadDeviceAnalyticsAndPolicy(deviceId)
                 }
                 .onFailure { err ->
-                    _state.update { it.copy(errorMessage = formatFriendlyError(err, "保存规则失败")) }
+                    _state.update { it.copy(errorMessage = formatFriendlyError(err, "创建规则失败")) }
                 }
         }
+    }
+
+    fun updatePolicyRule(deviceId: String, ruleId: String, request: UpdatePolicyRuleRequest) {
+        if (guardianAccessToken.isBlank()) return
+        scope.launch {
+            runCatching { withGuardianAuth { tok -> client.updatePolicyRule(tok, deviceId, ruleId, request) } }
+                .onSuccess {
+                    _state.update { it.copy(statusMessage = "规则已更新", errorMessage = null) }
+                    loadDeviceAnalyticsAndPolicy(deviceId)
+                }
+                .onFailure { err ->
+                    _state.update { it.copy(errorMessage = formatFriendlyError(err, "更新规则失败")) }
+                }
+        }
+    }
+
+    fun togglePolicyRuleEnabled(deviceId: String, rule: PolicyRule, enabled: Boolean) {
+        updatePolicyRule(
+            deviceId = deviceId,
+            ruleId = rule.canonicalId,
+            request = UpdatePolicyRuleRequest(
+                moduleId = rule.moduleId,
+                ruleType = rule.ruleType,
+                schemaVersion = rule.schemaVersion,
+                enabled = enabled,
+                priority = rule.priority,
+                payload = rule.payload,
+            ),
+        )
     }
 
     fun deletePolicyRule(deviceId: String, ruleId: String) {

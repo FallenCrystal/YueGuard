@@ -91,7 +91,7 @@ func (m *Module) Descriptor() protocol.ModuleDescriptor {
 		ID:          ModuleID,
 		Name:        "App Usage Control",
 		Version:     ModuleVersion,
-		Description: "Installed app inventory, monotonic foreground session recording, local-midnight daily/weekly/monthly analytics, 9-tier duration & schedule enforcement, and extra-time unlock workflows.",
+		Description: "Installed app inventory, monotonic foreground session recording, local-midnight daily/weekly/monthly analytics, flexible priority allowlist/blocklist, daily quota & session enforcement, and extra-time unlock workflows.",
 		Enabled:     true,
 		Builtin:     true,
 		Capabilities: []string{
@@ -101,11 +101,10 @@ func (m *Module) Descriptor() protocol.ModuleDescriptor {
 			"app_usage.unlock_request.v1",
 		},
 		RuleTypes: []string{
+			RuleTypeAllowlist,
+			RuleTypeBlocklist,
 			RuleTypeDailyQuota,
 			RuleTypeSessionLimit,
-			RuleTypeScheduleBlock,
-			RuleTypeAppBlock,
-			RuleTypeWhitelist,
 		},
 		EventTypes: []string{
 			EventTypeUsageSessionRecorded,
@@ -141,13 +140,13 @@ func (m *Module) Migrate(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-// ValidatePolicy validates the 5 app_usage rule types (schema_version == 1).
+// ValidatePolicy validates the 4 app_usage rule types (schema_version == 1).
 func (m *Module) ValidatePolicy(ruleType string, schemaVersion int, payload json.RawMessage) error {
 	return ValidateRulePayload(ruleType, schemaVersion, payload)
 }
 
-// ValidatePolicyWithExisting checks pure in-memory cross-rule conflicts (same-package app_block + whitelist -> 409).
-// NEVER queries SQLite (runs inside MaxOpenConns(1) write tx).
+// ValidatePolicyWithExisting checks pure in-memory cross-rule conflicts.
+// Allowlist and blocklist coexist by priority; NEVER queries SQLite (runs inside MaxOpenConns(1) write tx).
 func (m *Module) ValidatePolicyWithExisting(
 	_ context.Context,
 	_ string,

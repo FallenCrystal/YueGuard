@@ -33,7 +33,7 @@ def _add_all_day_block(
     guardian.client.create_policy_rule(
         device_id,
         "app_usage",
-        "schedule_block",
+        "blocklist",
         {
             "package_id": package_id,
             "start_local_time": "00:00",
@@ -46,7 +46,7 @@ def _add_all_day_block(
         guardian.client.create_policy_rule(
             device_id,
             "app_usage",
-            "schedule_block",
+            "blocklist",
             {
                 "package_id": package_id,
                 "start_local_time": "12:00",

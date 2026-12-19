@@ -76,6 +76,7 @@ type AppUsageSummaryItem struct {
 	DurationMs     int64   `json:"duration_ms"`
 	LaunchCount    int64   `json:"launch_count"`
 	DailyLimitSec  *int64  `json:"daily_limit_sec"`
+	DailyLimitMode string  `json:"daily_limit_mode,omitempty"`
 	UtilizationPct float64 `json:"utilization_pct"`
 }
 
@@ -700,6 +701,7 @@ func getUsageSummary(
 	hourlyMs := make([]int64, 24)
 	dailyTotals := make(map[string]int64, numDays)
 	byAppMap := make(map[string]*AppUsageSummaryItem)
+	appDailyMs := make(map[string]map[string]int64)
 	byCatMap := make(map[string]int64)
 	var totalMs int64
 
@@ -726,6 +728,10 @@ func getUsageSummary(
 		}
 		item.DurationMs += rr.durationMs
 		item.LaunchCount += rr.launchCount
+		if appDailyMs[rr.packageID] == nil {
+			appDailyMs[rr.packageID] = make(map[string]int64)
+		}
+		appDailyMs[rr.packageID][rr.localDate] += rr.durationMs
 	}
 
 	// Build complete zero-filled daily_breakdown in ascending date order.
@@ -738,18 +744,43 @@ func getUsageSummary(
 		})
 	}
 
-	// Compute daily_limit_sec and utilization_pct per app using PolicyBundle rules.
-	isWeekend := anchor.Weekday() == time.Saturday || anchor.Weekday() == time.Sunday
+	// Compute daily_limit_sec, daily_limit_mode, and utilization_pct per app using PolicyBundle rules.
+	// For multi-day summaries (weekly/monthly), evaluate each local calendar day separately so
+	// temporary effective_from/effective_to rules are not extrapolated across the entire period.
 	byApp := make([]AppUsageSummaryItem, 0, len(byAppMap))
 	for _, item := range byAppMap {
-		limitSec := computeEffectiveDailyLimitSec(item.PackageID, item.Category, isWeekend, bundle, appGroupsMap)
+		limitSec, limitMode := computeEffectiveDailyLimitSec(item.PackageID, anchor, bundle, appGroupsMap)
 		item.DailyLimitSec = limitSec
-		if limitSec != nil {
-			denomSec := float64(*limitSec) * float64(numDays)
-			if denomSec > 0 {
-				item.UtilizationPct = math.Round((float64(item.DurationMs)/1000.0)/denomSec*10000.0) / 100.0
-			} else if item.DurationMs > 0 {
-				item.UtilizationPct = 100.0
+		item.DailyLimitMode = limitMode
+		if numDays == 1 {
+			if limitSec != nil {
+				denomSec := float64(*limitSec)
+				if denomSec > 0 {
+					item.UtilizationPct = math.Round((float64(item.DurationMs)/1000.0)/denomSec*10000.0) / 100.0
+				} else if item.DurationMs > 0 {
+					item.UtilizationPct = 100.0
+				}
+			}
+		} else {
+			var denomSec float64
+			var boundedUsageMs int64
+			boundedDays := 0
+			pkgDays := appDailyMs[item.PackageID]
+			for i := 0; i < numDays; i++ {
+				day := startDate.AddDate(0, 0, i)
+				dayLimit, _ := computeEffectiveDailyLimitSec(item.PackageID, day, bundle, appGroupsMap)
+				if dayLimit != nil {
+					boundedDays++
+					denomSec += float64(*dayLimit)
+					boundedUsageMs += pkgDays[day.Format("2006-01-02")]
+				}
+			}
+			if boundedDays > 0 {
+				if denomSec > 0 {
+					item.UtilizationPct = math.Round((float64(boundedUsageMs)/1000.0)/denomSec*10000.0) / 100.0
+				} else if boundedUsageMs > 0 {
+					item.UtilizationPct = 100.0
+				}
 			}
 		}
 		byApp = append(byApp, *item)
@@ -797,29 +828,80 @@ func getUsageSummary(
 }
 
 func computeEffectiveDailyLimitSec(
-	packageID, category string,
-	isWeekend bool,
+	packageID string,
+	anchor time.Time,
 	bundle protocol.PolicyBundle,
 	appGroups map[string][]string,
-) *int64 {
-	// Check Tier 1 system whitelist & Tier 3 explicit package whitelist -> unbounded (nil).
+) (*int64, string) {
+	// Check Tier 1 system mandatory whitelist -> unbounded (nil).
 	for _, sys := range DefaultSystemMandatoryWhitelist {
 		if sys == packageID {
-			return nil
-		}
-	}
-	for _, r := range bundle.Rules {
-		if r.ModuleID != ModuleID || !r.Enabled || r.RuleType != RuleTypeWhitelist {
-			continue
-		}
-		if wl, err := eval.ParseWhitelist(r.Payload); err == nil {
-			if wl.Target.Type == TargetPackage && wl.Target.Value == packageID {
-				return nil
-			}
+			return nil, ""
 		}
 	}
 
+	dateStr := anchor.Format("2006-01-02")
+	isWeekend := anchor.Weekday() == time.Saturday || anchor.Weekday() == time.Sunday
+	todayISO := int(anchor.Weekday())
+	if anchor.Weekday() == time.Sunday {
+		todayISO = 7
+	}
+	dayContains := func(days []int, d int) bool {
+		for _, v := range days {
+			if v == d {
+				return true
+			}
+		}
+		return false
+	}
+
+	// If an all-day allowlist with bypass_quotas=true applies today and beats all all-day blocklists,
+	// treat the app's daily limit as unbounded (nil).
+	hasAllDayAllow := false
+	maxAllowPriority := 0
+	hasAllDayBlock := false
+	maxBlockPriority := 0
+	for _, r := range bundle.Rules {
+		if r.ModuleID != ModuleID || !r.Enabled {
+			continue
+		}
+		switch r.RuleType {
+		case RuleTypeAllowlist:
+			al, err := eval.ParseAllowlist(r.Payload)
+			if err != nil || !al.BypassQuotas || al.Schedule.HasTimeWindow {
+				continue
+			}
+			if !al.DateRange.ContainsDate(dateStr) || !dayContains(al.Schedule.DaysOfWeek, todayISO) {
+				continue
+			}
+			if eval.MatchesTarget(al.Target, packageID, appGroups) {
+				if !hasAllDayAllow || r.Priority > maxAllowPriority {
+					hasAllDayAllow = true
+					maxAllowPriority = r.Priority
+				}
+			}
+		case RuleTypeBlocklist:
+			bl, err := eval.ParseBlocklist(r.Payload)
+			if err != nil || bl.Schedule.HasTimeWindow {
+				continue
+			}
+			if !bl.DateRange.ContainsDate(dateStr) || !dayContains(bl.Schedule.DaysOfWeek, todayISO) {
+				continue
+			}
+			if eval.MatchesTarget(bl.Target, packageID, appGroups) {
+				if !hasAllDayBlock || r.Priority > maxBlockPriority {
+					hasAllDayBlock = true
+					maxBlockPriority = r.Priority
+				}
+			}
+		}
+	}
+	if hasAllDayAllow && (!hasAllDayBlock || maxAllowPriority > maxBlockPriority) {
+		return nil, ""
+	}
+
 	var best *int64
+	bestMode := ""
 	for _, r := range bundle.Rules {
 		if r.ModuleID != ModuleID || !r.Enabled || r.RuleType != RuleTypeDailyQuota {
 			continue
@@ -828,19 +910,27 @@ func computeEffectiveDailyLimitSec(
 		if err != nil {
 			continue
 		}
-		if !eval.MatchesTarget(dq.Target, packageID, category, appGroups) {
+		if !dq.DateRange.ContainsDate(dateStr) || !dayContains(dq.DaysOfWeek, todayISO) {
+			continue
+		}
+		if !eval.MatchesTarget(dq.Target, packageID, appGroups) {
 			continue
 		}
 		lim := dq.WeekdayLimitSec
 		if isWeekend {
 			lim = dq.WeekendLimitSec
 		}
-		if best == nil || lim < *best {
+		mode := string(dq.QuotaMode)
+		if dq.Target.Type == eval.TargetPackage || mode == "" {
+			mode = string(eval.QuotaModePerApp)
+		}
+		if best == nil || lim < *best || (lim == *best && mode == string(eval.QuotaModeShared) && bestMode != string(eval.QuotaModeShared)) {
 			v := lim
 			best = &v
+			bestMode = mode
 		}
 	}
-	return best
+	return best, bestMode
 }
 
 // --- Timeline & Export ---

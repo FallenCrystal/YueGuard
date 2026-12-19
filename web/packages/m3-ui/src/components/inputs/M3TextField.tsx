@@ -10,7 +10,7 @@ export interface M3TextFieldProps {
   onBlur?: () => void;
   onKeyDown?: React.KeyboardEventHandler<HTMLInputElement | HTMLTextAreaElement>;
   variant?: 'outlined' | 'filled';
-  type?: 'text' | 'email' | 'password' | 'number' | 'search' | 'url' | 'time';
+  type?: 'text' | 'email' | 'password' | 'number' | 'search' | 'url' | 'time' | 'date';
   placeholder?: string;
   supportingText?: string;
   errorText?: string;
@@ -62,7 +62,7 @@ export function M3TextField({
   const [focused, setFocused] = useState(false);
 
   const hasError = Boolean(errorText);
-  const hasValue = value.length > 0 || Boolean(placeholder) || type === 'time';
+  const hasValue = value.length > 0 || Boolean(placeholder) || type === 'time' || type === 'date';
   const floated = focused || hasValue;
   const helperText = errorText || supportingText;
 

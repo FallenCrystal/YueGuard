@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { PolicyBundle, PolicyRule, TemporaryGrant } from '@yueguard/api-client';
-import { evaluateAppUsagePolicy } from './evaluator.ts';
+import { evaluateAppUsagePolicy, parseRuleTarget } from './evaluator.ts';
 
 function makeBundle(
   rules: PolicyRule[],
@@ -35,13 +35,25 @@ function makeRule(
   };
 }
 
-describe('Local 9-Tier app_usage Policy Evaluator', () => {
-  it('Tier 1 System Mandatory Whitelist always allows even if app_block exists', () => {
+describe('Local Flexible app_usage Policy Evaluator', () => {
+  it('Rejects legacy category targets cleanly', () => {
+    expect(parseRuleTarget({ target: { type: 'category', value: 'games' } })).toBeNull();
+    expect(parseRuleTarget({ category: 'games' })).toBeNull();
+    expect(parseRuleTarget({ target: { type: 'packages', packages: ['com.a', 'com.b'] } })).toEqual({
+      type: 'packages',
+      value: '',
+      packages: ['com.a', 'com.b'],
+    });
+  });
+
+  it('Tier 1 System Mandatory Whitelist always allows even if high-priority blocklist exists', () => {
     const bundle = makeBundle([
-      makeRule('r_blk', 'app_block', {
-        target: { type: 'package', value: 'com.yueguard.android' },
-        action: 'hard_block',
-      }),
+      makeRule(
+        'r_blk',
+        'blocklist',
+        { target: { type: 'global', value: '*' }, action: 'hard_block' },
+        999,
+      ),
     ]);
     const res = evaluateAppUsagePolicy(bundle, {
       packageId: 'com.yueguard.android',
@@ -51,12 +63,12 @@ describe('Local 9-Tier app_usage Policy Evaluator', () => {
     expect(res.tier).toBe(1);
   });
 
-  it('Tier 2 TemporaryGrant respects override_hard_block false vs true against Tier 4 app_block', () => {
+  it('Tier 2 TemporaryGrant respects override_hard_block false vs true against Tier 3 hard_block blocklist', () => {
     const nowMs = Date.parse('2026-12-18T12:00:00Z');
-    const appBlock = makeRule('r_blk', 'app_block', {
-      target: { type: 'package', value: 'com.demo.game' },
+    const blockRule = makeRule('r_blk', 'blocklist', {
+      target: { type: 'packages', packages: ['com.demo.game'] },
       action: 'hard_block',
-      reason: 'blocked',
+      label: 'blocked',
     });
 
     const normalGrant: TemporaryGrant = {
@@ -68,16 +80,16 @@ describe('Local 9-Tier app_usage Policy Evaluator', () => {
       expires_at: '2026-12-18T12:30:00Z',
       payload: { package_id: 'com.demo.game' },
     };
-    const resNoOverride = evaluateAppUsagePolicy(makeBundle([appBlock], [normalGrant]), {
+    const resNoOverride = evaluateAppUsagePolicy(makeBundle([blockRule], [normalGrant]), {
       packageId: 'com.demo.game',
       nowUtcMs: nowMs,
       timezoneOffsetMin: 0,
     });
     expect(resNoOverride.decision).toBe('HARD_BLOCK');
-    expect(resNoOverride.tier).toBe(4);
+    expect(resNoOverride.tier).toBe(3);
 
     const overrideGrant: TemporaryGrant = { ...normalGrant, id: 'g2', grant_id: 'g2', override_hard_block: true };
-    const resOverride = evaluateAppUsagePolicy(makeBundle([appBlock], [overrideGrant]), {
+    const resOverride = evaluateAppUsagePolicy(makeBundle([blockRule], [overrideGrant]), {
       packageId: 'com.demo.game',
       nowUtcMs: nowMs,
       timezoneOffsetMin: 0,
@@ -87,43 +99,66 @@ describe('Local 9-Tier app_usage Policy Evaluator', () => {
     expect(resOverride.remainingSec).toBe(1800);
   });
 
-  it('Tier 3 explicit whitelist beats Tier 5 schedule_block and Tier 6 daily_quota', () => {
-    const bundle = makeBundle([
-      makeRule('r_wl', 'whitelist', {
-        target: { type: 'package', value: 'com.demo.study' },
-        always_allowed: true,
-      }),
-      makeRule('r_q', 'daily_quota', {
-        target: { type: 'global', value: '*' },
-        weekday_limit_sec: 60,
-        weekend_limit_sec: 60,
-        action: 'hard_block',
-      }),
-    ]);
-    const res = evaluateAppUsagePolicy(bundle, {
+  it('Tier 3 priority allowlist vs blocklist: higher priority wins, tie favors blocklist', () => {
+    const nowMs = Date.parse('2026-12-18T12:00:00Z');
+    const allowHigh = makeRule(
+      'r_alw',
+      'allowlist',
+      { target: { type: 'packages', packages: ['com.demo.study', 'com.demo.dict'] }, bypass_quotas: true },
+      200,
+    );
+    const blockGlobal = makeRule(
+      'r_blk',
+      'blocklist',
+      { target: { type: 'global', value: '*' }, action: 'hard_block' },
+      100,
+    );
+    const quota = makeRule('r_q', 'daily_quota', {
+      target: { type: 'global', value: '*' },
+      weekday_limit_sec: 60,
+      weekend_limit_sec: 60,
+      action: 'hard_block',
+    });
+
+    // Allowlist (200) > Blocklist (100) -> ALLOW and bypasses quota!
+    const resAllow = evaluateAppUsagePolicy(makeBundle([blockGlobal, allowHigh, quota]), {
       packageId: 'com.demo.study',
+      nowUtcMs: nowMs,
       usedTodayByPackageSec: { 'com.demo.study': 3600 },
       usedTodayTotalSec: 3600,
       timezoneOffsetMin: 0,
     });
-    expect(res.decision).toBe('ALLOW');
-    expect(res.tier).toBe(3);
+    expect(resAllow.decision).toBe('ALLOW');
+    expect(resAllow.tier).toBe(3);
+    expect(resAllow.ruleId).toBe('r_alw');
+
+    // Equal priority (100 == 100) -> Blocklist wins!
+    const allowTie = makeRule('r_alw_tie', 'allowlist', { package_id: 'com.demo.study' }, 100);
+    const resTie = evaluateAppUsagePolicy(makeBundle([blockGlobal, allowTie]), {
+      packageId: 'com.demo.study',
+      nowUtcMs: nowMs,
+      timezoneOffsetMin: 0,
+    });
+    expect(resTie.decision).toBe('HARD_BLOCK');
+    expect(resTie.tier).toBe(3);
+    expect(resTie.ruleId).toBe('r_blk');
   });
 
-  it('Tier 5 overnight schedule_block (22:00-07:00) enforces ISO weekday carryover in skew-adjusted local time', () => {
-    // Schedule active ONLY on Friday (ISO 5) 22:00 -> Saturday 07:00
+  it('Tier 3 overnight blocklist (22:00-07:00) enforces ISO weekday carryover and effective dates', () => {
     const bundle = makeBundle([
-      makeRule('r_bed', 'schedule_block', {
+      makeRule('r_bed', 'blocklist', {
         target: { type: 'global', value: '*' },
         days_of_week: [5],
         start_local_time: '22:00',
         end_local_time: '07:00',
+        effective_from: '2026-12-18',
+        effective_to: '2026-12-18',
         action: 'hard_block',
-        label: 'Friday bedtime',
+        label: 'Friday exam bedtime',
       }),
     ]);
 
-    // 2026-12-19 is Saturday; at 02:30 UTC+8 (= 2026-12-18T18:30:00Z), prevISO is Friday (5) -> BLOCKED!
+    // 2026-12-19 02:30 UTC+8 (= 2026-12-18T18:30:00Z): prevDate is Fri 2026-12-18 -> BLOCKED!
     const satEarlyMorningUtc = Date.parse('2026-12-18T18:30:00Z');
     const blocked = evaluateAppUsagePolicy(bundle, {
       packageId: 'com.demo.game',
@@ -131,55 +166,72 @@ describe('Local 9-Tier app_usage Policy Evaluator', () => {
       timezoneOffsetMin: 480,
     });
     expect(blocked.decision).toBe('HARD_BLOCK');
-    expect(blocked.tier).toBe(5);
-    expect(blocked.reason).toBe('Friday bedtime');
+    expect(blocked.tier).toBe(3);
+    expect(blocked.reason).toBe('Friday exam bedtime');
 
-    // At 08:00 UTC+8 Saturday (= 2026-12-19T00:00:00Z) -> ALLOWED!
-    const satMorningUtc = Date.parse('2026-12-19T00:00:00Z');
-    const allowed = evaluateAppUsagePolicy(bundle, {
+    // 2026-12-26 02:30 UTC+8 (next Friday night carryover): outside effective_to -> ALLOWED!
+    const nextWeekSatEarlyUtc = Date.parse('2026-12-25T18:30:00Z');
+    const expired = evaluateAppUsagePolicy(bundle, {
       packageId: 'com.demo.game',
-      nowUtcMs: satMorningUtc,
+      nowUtcMs: nextWeekSatEarlyUtc,
       timezoneOffsetMin: 480,
     });
-    expect(allowed.decision).toBe('ALLOW');
-    expect(allowed.tier).toBe(9);
+    expect(expired.decision).toBe('ALLOW');
+    expect(expired.tier).toBe(7);
   });
 
-  it('Tier 6 daily_quota distinguishes weekday vs weekend and aggregates app_group usage', () => {
+  it('Tier 4 daily_quota supports per_app vs shared mode and blocks when ANY quota is exhausted', () => {
+    const nowMs = Date.parse('2026-12-18T12:00:00Z'); // Friday
     const bundle = makeBundle([
-      makeRule('r_dq', 'daily_quota', {
-        target: { type: 'app_group', value: 'ag_games' },
+      makeRule('r_per_app', 'daily_quota', {
+        target: { type: 'packages', packages: ['com.demo.game', 'com.demo.arcade'] },
+        quota_mode: 'per_app',
         weekday_limit_sec: 1800,
-        weekend_limit_sec: 3600,
-        action: 'soft_block',
+        weekend_limit_sec: 1800,
+        action: 'hard_block',
+      }),
+      makeRule('r_shared', 'daily_quota', {
+        target: { type: 'packages', packages: ['com.demo.game', 'com.demo.arcade'] },
+        quota_mode: 'shared',
+        weekday_limit_sec: 2400,
+        weekend_limit_sec: 2400,
+        action: 'hard_block',
       }),
     ]);
-    const appGroups = [{ id: 'ag_games', name: 'Games', packages: ['com.demo.game', 'com.demo.arcade'] }];
 
-    // Friday 2026-12-18 12:00 UTC (weekday): 1000 + 900 = 1900 >= 1800 -> SOFT_BLOCK
-    const weekdayRes = evaluateAppUsagePolicy(bundle, {
+    // game=1800, arcade=0 -> per_app blocks game, arcade still allowed with min(1800, 600)=600s
+    const gameBlocked = evaluateAppUsagePolicy(bundle, {
       packageId: 'com.demo.game',
-      nowUtcMs: Date.parse('2026-12-18T12:00:00Z'),
+      nowUtcMs: nowMs,
       timezoneOffsetMin: 0,
-      usedTodayByPackageSec: { 'com.demo.game': 1000, 'com.demo.arcade': 900 },
-      appGroups,
+      usedTodayByPackageSec: { 'com.demo.game': 1800, 'com.demo.arcade': 0 },
     });
-    expect(weekdayRes.decision).toBe('SOFT_BLOCK');
-    expect(weekdayRes.tier).toBe(6);
+    expect(gameBlocked.decision).toBe('HARD_BLOCK');
+    expect(gameBlocked.tier).toBe(4);
+    expect(gameBlocked.ruleId).toBe('r_per_app');
 
-    // Saturday 2026-12-19 12:00 UTC (weekend): 1900 < 3600 -> ALLOW with 1700s left
-    const weekendRes = evaluateAppUsagePolicy(bundle, {
-      packageId: 'com.demo.game',
-      nowUtcMs: Date.parse('2026-12-19T12:00:00Z'),
+    const arcadeAllowed = evaluateAppUsagePolicy(bundle, {
+      packageId: 'com.demo.arcade',
+      nowUtcMs: nowMs,
       timezoneOffsetMin: 0,
-      usedTodayByPackageSec: { 'com.demo.game': 1000, 'com.demo.arcade': 900 },
-      appGroups,
+      usedTodayByPackageSec: { 'com.demo.game': 1800, 'com.demo.arcade': 0 },
     });
-    expect(weekendRes.decision).toBe('ALLOW');
-    expect(weekendRes.remainingSec).toBe(1700);
+    expect(arcadeAllowed.decision).toBe('ALLOW');
+    expect(arcadeAllowed.remainingSec).toBe(600);
+
+    // game=1200, arcade=1200 -> shared pool 2400 exhausted -> BOTH blocked!
+    const sharedBlocked = evaluateAppUsagePolicy(bundle, {
+      packageId: 'com.demo.arcade',
+      nowUtcMs: nowMs,
+      timezoneOffsetMin: 0,
+      usedTodayByPackageSec: { 'com.demo.game': 1200, 'com.demo.arcade': 1200 },
+    });
+    expect(sharedBlocked.decision).toBe('HARD_BLOCK');
+    expect(sharedBlocked.tier).toBe(4);
+    expect(sharedBlocked.ruleId).toBe('r_shared');
   });
 
-  it('Tier 7 session_limit enforces continuous duration and active cooldown, and Tier 8 WARN avoids backward threshold fire', () => {
+  it('Tier 5 session_limit enforces continuous duration and active cooldown, and Tier 6 WARN avoids backward threshold fire', () => {
     const nowMs = Date.parse('2026-12-18T12:00:00Z');
     const bundle = makeBundle([
       makeRule('r_sess', 'session_limit', {
@@ -191,7 +243,6 @@ describe('Local 9-Tier app_usage Policy Evaluator', () => {
       }),
     ]);
 
-    // 550s used -> 50s remaining -> tightest crossed threshold is 60s -> WARN
     const warn60 = evaluateAppUsagePolicy(bundle, {
       packageId: 'com.demo.video',
       nowUtcMs: nowMs,
@@ -200,10 +251,9 @@ describe('Local 9-Tier app_usage Policy Evaluator', () => {
       firedWarnings: {},
     });
     expect(warn60.decision).toBe('WARN');
-    expect(warn60.tier).toBe(8);
+    expect(warn60.tier).toBe(6);
     expect(warn60.warnThresholdSec).toBe(60);
 
-    // Once r_sess:60 is fired, must NOT retroactively fire looser 300s threshold!
     const noBackwardWarn = evaluateAppUsagePolicy(bundle, {
       packageId: 'com.demo.video',
       nowUtcMs: nowMs,
@@ -212,9 +262,8 @@ describe('Local 9-Tier app_usage Policy Evaluator', () => {
       firedWarnings: { 'r_sess:60': true },
     });
     expect(noBackwardWarn.decision).toBe('ALLOW');
-    expect(noBackwardWarn.tier).toBe(9);
+    expect(noBackwardWarn.tier).toBe(7);
 
-    // Cooldown active -> HARD_BLOCK session_cooldown
     const inCooldown = evaluateAppUsagePolicy(bundle, {
       packageId: 'com.demo.video',
       nowUtcMs: nowMs,
@@ -223,146 +272,13 @@ describe('Local 9-Tier app_usage Policy Evaluator', () => {
       cooldownUntilByRuleMs: { r_sess: nowMs + 120_000 },
     });
     expect(inCooldown.decision).toBe('HARD_BLOCK');
-    expect(inCooldown.tier).toBe(7);
+    expect(inCooldown.tier).toBe(5);
     expect(inCooldown.reason).toBe('session_cooldown');
   });
 
-  it('[G2-6 Vector 1] Tier 8 multi-rule warning picks smallest warnThresholdSec across rules regardless of target scope', () => {
-    const nowMs = Date.parse('2026-12-18T12:00:00Z');
-    const bundle = makeBundle([
-      makeRule('r_pkg', 'daily_quota', {
-        target: { type: 'package', value: 'com.demo.game' },
-        weekday_limit_sec: 1000,
-        weekend_limit_sec: 1000,
-        warn_thresholds_sec: [300],
-        action: 'hard_block',
-      }),
-      makeRule('r_cat', 'daily_quota', {
-        target: { type: 'category', value: 'games' },
-        weekday_limit_sec: 770,
-        weekend_limit_sec: 770,
-        warn_thresholds_sec: [60],
-        action: 'hard_block',
-      }),
-    ]);
-
-    // 720s used -> r_pkg has 280s rem (threshold 300s), r_cat has 50s rem (threshold 60s) -> r_cat MUST win!
-    const res = evaluateAppUsagePolicy(bundle, {
-      packageId: 'com.demo.game',
-      category: 'games',
-      nowUtcMs: nowMs,
-      timezoneOffsetMin: 0,
-      usedTodayByPackageSec: { 'com.demo.game': 720 },
-      appCategoryByPackage: { 'com.demo.game': 'games' },
-    });
-    expect(res.decision).toBe('WARN');
-    expect(res.tier).toBe(8);
-    expect(res.ruleId).toBe('r_cat');
-    expect(res.warnThresholdSec).toBe(60);
-    expect(res.remainingSec).toBe(50);
-  });
-
-  it('[G2-6 Vector 2] flat target_type=app_group and shorthand app_group_id inspect top-level payload.packages', () => {
-    const flatBundle = makeBundle([
-      makeRule('r_grp_flat', 'app_block', {
-        target_type: 'app_group',
-        target_value: 'ag_inline',
-        packages: ['com.demo.game'],
-        action: 'hard_block',
-      }),
-    ]);
-    const resFlat = evaluateAppUsagePolicy(flatBundle, {
-      packageId: 'com.demo.game',
-      timezoneOffsetMin: 0,
-    });
-    expect(resFlat.decision).toBe('HARD_BLOCK');
-    expect(resFlat.tier).toBe(4);
-    expect(resFlat.ruleId).toBe('r_grp_flat');
-
-    const shortBundle = makeBundle([
-      makeRule('r_grp_short', 'app_block', {
-        app_group_id: 'ag_inline_2',
-        packages: ['com.demo.game'],
-        action: 'hard_block',
-      }),
-    ]);
-    const resShort = evaluateAppUsagePolicy(shortBundle, {
-      packageId: 'com.demo.game',
-      timezoneOffsetMin: 0,
-    });
-    expect(resShort.decision).toBe('HARD_BLOCK');
-    expect(resShort.tier).toBe(4);
-    expect(resShort.ruleId).toBe('r_grp_short');
-  });
-
-  it('[G2-6 Vector 3] ignores invalid daily_quota with weekday_limit_sec=0 and weekend_limit_sec=0 (Tier 9 ALLOW)', () => {
-    const bundle = makeBundle([
-      makeRule('r_zero', 'daily_quota', {
-        package_id: 'com.demo.game',
-        weekday_limit_sec: 0,
-        weekend_limit_sec: 0,
-        action: 'hard_block',
-      }),
-    ]);
-    const res = evaluateAppUsagePolicy(bundle, {
-      packageId: 'com.demo.game',
-      nowUtcMs: Date.parse('2026-12-18T12:00:00Z'),
-      timezoneOffsetMin: 0,
-    });
-    expect(res.decision).toBe('ALLOW');
-    expect(res.tier).toBe(9);
-  });
-
-  it('[G2-6 Vectors 4a & 4b] Tier 2 grant treats empty shorthand as wildcard and rejects conflicting target fail-closed', () => {
-    const nowMs = Date.parse('2026-12-18T12:00:00Z');
-    const blockRule = makeRule('r_blk', 'app_block', {
-      package_id: 'com.demo.game',
-      action: 'hard_block',
-    });
-
-    // Vector 4a: empty shorthand { package_id: "", extra_sec: 900 } -> wildcard ALLOW
-    const emptyGrant: TemporaryGrant = {
-      id: 'g_empty',
-      grant_id: 'g_empty',
-      module_id: 'app_usage',
-      grant_type: 'extra_time',
-      override_hard_block: true,
-      expires_at: '2026-12-18T12:15:00Z',
-      payload: { package_id: '', extra_sec: 900 },
-    };
-    const resEmpty = evaluateAppUsagePolicy(makeBundle([blockRule], [emptyGrant]), {
-      packageId: 'com.demo.game',
-      nowUtcMs: nowMs,
-      timezoneOffsetMin: 0,
-    });
-    expect(resEmpty.decision).toBe('ALLOW');
-    expect(resEmpty.tier).toBe(2);
-
-    // Vector 4b: conflicting { target: { type: "package", value: "com.demo.game" }, package_id: "com.other" } -> fail-closed HARD_BLOCK
-    const conflictGrant: TemporaryGrant = {
-      id: 'g_conflict',
-      grant_id: 'g_conflict',
-      module_id: 'app_usage',
-      grant_type: 'extra_time',
-      override_hard_block: true,
-      expires_at: '2026-12-18T12:15:00Z',
-      payload: {
-        target: { type: 'package', value: 'com.demo.game' },
-        package_id: 'com.other',
-      },
-    };
-    const resConflict = evaluateAppUsagePolicy(makeBundle([blockRule], [conflictGrant]), {
-      packageId: 'com.demo.game',
-      nowUtcMs: nowMs,
-      timezoneOffsetMin: 0,
-    });
-    expect(resConflict.decision).toBe('HARD_BLOCK');
-    expect(resConflict.tier).toBe(4);
-  });
-
-  it('[BE-02 3-way parity] Tier 6/7 warn exhaustion preserves tighter upcoming hard_block/schedule_block nextDeadlineSec', () => {
+  it('Tier 4/5 warn exhaustion preserves tighter upcoming blocklist and daily_quota nextDeadlineSec', () => {
     const nowMs = Date.parse('2026-12-14T06:00:00Z'); // Monday 14:00 UTC+8
-    const t7Bundle = makeBundle([
+    const t5Bundle = makeBundle([
       makeRule('r_sess_warn', 'session_limit', {
         package_id: 'com.warnclobber.app',
         max_continuous_sec: 1,
@@ -376,25 +292,25 @@ describe('Local 9-Tier app_usage Policy Evaluator', () => {
         action: 'hard_block',
       }),
     ]);
-    const res7 = evaluateAppUsagePolicy(t7Bundle, {
+    const res5 = evaluateAppUsagePolicy(t5Bundle, {
       packageId: 'com.warnclobber.app',
       nowUtcMs: nowMs,
       timezoneOffsetMin: 480,
       usedTodayByPackageSec: { 'com.warnclobber.app': 1 },
       continuousSessionSec: 1,
     });
-    expect(res7.decision).toBe('WARN');
-    expect(res7.tier).toBe(7);
-    expect(res7.nextDeadlineSec).toBe(2);
+    expect(res5.decision).toBe('WARN');
+    expect(res5.tier).toBe(5);
+    expect(res5.nextDeadlineSec).toBe(2);
 
-    const t6Bundle = makeBundle([
+    const t4Bundle = makeBundle([
       makeRule('r_dq_warn', 'daily_quota', {
         package_id: 'com.warnclobber.t6',
         weekday_limit_sec: 10,
         weekend_limit_sec: 10,
         action: 'warn',
       }),
-      makeRule('r_sched', 'schedule_block', {
+      makeRule('r_blk', 'blocklist', {
         package_id: 'com.warnclobber.t6',
         days_of_week: [1],
         start_local_time: '14:05',
@@ -402,15 +318,112 @@ describe('Local 9-Tier app_usage Policy Evaluator', () => {
         action: 'hard_block',
       }),
     ]);
-    const res6 = evaluateAppUsagePolicy(t6Bundle, {
+    const res4 = evaluateAppUsagePolicy(t4Bundle, {
       packageId: 'com.warnclobber.t6',
       nowUtcMs: nowMs,
       timezoneOffsetMin: 480,
       usedTodayByPackageSec: { 'com.warnclobber.t6': 10 },
     });
-    expect(res6.decision).toBe('WARN');
-    expect(res6.tier).toBe(6);
-    expect(res6.nextDeadlineSec).toBe(300);
+    expect(res4.decision).toBe('WARN');
+    expect(res4.tier).toBe(4);
+    expect(res4.nextDeadlineSec).toBe(300);
+  });
+
+  it('enforces H1/H4/M6/M7 review regressions', () => {
+    const nowMs = Date.parse('2026-12-14T06:00:00Z'); // Mon 14:00 UTC+8
+
+    // H1: fail-closed grant matching for empty/blank packages and missing target_type
+    for (const payload of [
+      { packages: [] },
+      { packages: [''] },
+      { packages: ['   '] },
+      { target_value: 'com.game.a' },
+      { target_id: 'grp_1' },
+    ]) {
+      const bundle = makeBundle(
+        [makeRule('r_blk', 'blocklist', { target: { type: 'packages', packages: ['com.game.a'] }, action: 'soft_block' })],
+        [
+          {
+            id: 'g1',
+            grant_id: 'g1',
+            device_id: 'dev',
+            module_id: 'app_usage',
+            grant_type: 'offline_unlock',
+            override_hard_block: false,
+            payload,
+            expires_at: new Date(nowMs + 3_600_000).toISOString(),
+            created_at: new Date(nowMs).toISOString(),
+          },
+        ],
+      );
+      const res = evaluateAppUsagePolicy(bundle, {
+        packageId: 'com.game.a',
+        nowUtcMs: nowMs,
+        timezoneOffsetMin: 480,
+      });
+      expect(res.decision).toBe('SOFT_BLOCK');
+      expect(res.tier).toBe(3);
+    }
+
+    // H4 + M6: session_limit returns cooldownSec and folds upcoming bypass allowlist into nextDeadlineSec
+    const sessionBundle = makeBundle([
+      makeRule('r_sess', 'session_limit', {
+        package_id: 'com.game.a',
+        max_continuous_sec: 60,
+        cooldown_sec: 900,
+        action: 'hard_block',
+      }),
+      makeRule(
+        'r_allow',
+        'allowlist',
+        {
+          package_id: 'com.game.a',
+          days_of_week: [1],
+          start_local_time: '14:05',
+          end_local_time: '15:00',
+          bypass_quotas: true,
+        },
+        200,
+      ),
+    ]);
+    const resSess = evaluateAppUsagePolicy(sessionBundle, {
+      packageId: 'com.game.a',
+      nowUtcMs: nowMs,
+      timezoneOffsetMin: 480,
+      continuousSessionSec: 60,
+    });
+    expect(resSess.decision).toBe('HARD_BLOCK');
+    expect(resSess.tier).toBe(5);
+    expect(resSess.cooldownSec).toBe(900);
+    expect(resSess.nextDeadlineSec).toBe(300);
+
+    // M7: package:"*" is NOT rewritten to global
+    const starPkg = makeBundle([
+      makeRule('r_star', 'blocklist', { target: { type: 'package', value: '*' }, action: 'hard_block' }),
+    ]);
+    const resStar = evaluateAppUsagePolicy(starPkg, {
+      packageId: 'com.game.a',
+      nowUtcMs: nowMs,
+      timezoneOffsetMin: 480,
+    });
+    expect(resStar.decision).toBe('ALLOW');
+
+    // M7: invalid warn_thresholds_sec rejects rule cleanly
+    const badThresh = makeBundle([
+      makeRule('r_bad', 'daily_quota', {
+        package_id: 'com.game.a',
+        weekday_limit_sec: 60,
+        weekend_limit_sec: 60,
+        warn_thresholds_sec: [1.5],
+        action: 'hard_block',
+      }),
+    ]);
+    const resBad = evaluateAppUsagePolicy(badThresh, {
+      packageId: 'com.game.a',
+      nowUtcMs: nowMs,
+      timezoneOffsetMin: 480,
+      usedTodayByPackageSec: { 'com.game.a': 120 },
+    });
+    expect(resBad.decision).toBe('ALLOW');
   });
 });
-

@@ -45,7 +45,7 @@ def test_f04_create_rule_increments_version_changes_hash_and_invalidates_etag(
     created = admin_guardian.client.create_policy_rule(
         paired_device.device_id,
         "app_usage",
-        "app_block",
+        "blocklist",
         {"package_id": "com.example.game", "action": "HARD_BLOCK"},
         expected_policy_version=v0,
     ).assert_status(201).json()
@@ -81,7 +81,7 @@ def test_f04_update_and_delete_rule_with_if_match_advance_policy_version(
     created = admin_guardian.client.create_policy_rule(
         paired_device.device_id,
         "app_usage",
-        "app_block",
+        "blocklist",
         {"package_id": "com.example.chat", "action": "HARD_BLOCK"},
         priority=100,
     ).assert_status(201).json()
@@ -99,7 +99,7 @@ def test_f04_update_and_delete_rule_with_if_match_advance_policy_version(
         rule_id,
         {
             "module_id": "app_usage",
-            "rule_type": "app_block",
+            "rule_type": "blocklist",
             "schema_version": 1,
             "enabled": False,
             "priority": 250,
@@ -154,7 +154,7 @@ def test_f04_active_device_receives_live_ws_policy_update_and_sends_ack(
         created = admin_guardian.client.create_policy_rule(
             paired_device.device_id,
             "app_usage",
-            "app_block",
+            "blocklist",
             {"package_id": "com.example.livepush", "action": "HARD_BLOCK"},
         ).assert_status(201).json()
         expected_ver = created["policy_version"]
@@ -199,7 +199,7 @@ def test_f04_standby_device_queues_policy_edit_and_syncs_in_hello_ack_on_wake(
     created = admin_guardian.client.create_policy_rule(
         paired_device.device_id,
         "app_usage",
-        "app_block",
+        "blocklist",
         {"package_id": "com.example.standbyqueue", "action": "HARD_BLOCK"},
     ).assert_status(201).json()
     v1 = created["policy_version"]

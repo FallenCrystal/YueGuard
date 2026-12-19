@@ -82,7 +82,7 @@ def test_s08_multi_tenant_family_isolation_and_pin_three_strike_lockout_alert(
         family_b.client.create_policy_rule(
             device_a_id,
             "app_usage",
-            "app_block",
+            "blocklist",
             {"package_id": "com.intruder.app", "action": "HARD_BLOCK"},
         ).assert_error(403)
         family_b.client.list_alerts(family_a.group_id).assert_error(403)
@@ -117,7 +117,7 @@ def test_s08_multi_tenant_family_isolation_and_pin_three_strike_lockout_alert(
         device_b.client.create_policy_rule(
             device_b.device_id,
             "app_usage",
-            "app_block",
+            "blocklist",
             {"package_id": "com.self.mod", "action": "HARD_BLOCK"},
         ).assert_error(403)
         device_b.client.admin_overview().assert_error(403)
@@ -297,7 +297,7 @@ def test_s09_active_low_power_coalesced_batching_and_etag_304_metrics(
     guardian.client.create_policy_rule(
         device_id,
         "app_usage",
-        "whitelist",
+        "allowlist",
         {"package_id": "com.study.app01"},
     ).assert_status(201)
     r_mutated = guardian.client.get_policy(

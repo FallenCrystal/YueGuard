@@ -13,16 +13,18 @@ const (
 	ModuleID      = eval.ModuleID
 	ModuleVersion = eval.ModuleVersion
 
-	RuleTypeDailyQuota    = eval.RuleTypeDailyQuota
-	RuleTypeSessionLimit  = eval.RuleTypeSessionLimit
-	RuleTypeScheduleBlock = eval.RuleTypeScheduleBlock
-	RuleTypeAppBlock      = eval.RuleTypeAppBlock
-	RuleTypeWhitelist     = eval.RuleTypeWhitelist
+	RuleTypeAllowlist    = eval.RuleTypeAllowlist
+	RuleTypeBlocklist    = eval.RuleTypeBlocklist
+	RuleTypeDailyQuota   = eval.RuleTypeDailyQuota
+	RuleTypeSessionLimit = eval.RuleTypeSessionLimit
 
 	TargetPackage  = eval.TargetPackage
+	TargetPackages = eval.TargetPackages
 	TargetAppGroup = eval.TargetAppGroup
-	TargetCategory = eval.TargetCategory
 	TargetGlobal   = eval.TargetGlobal
+
+	QuotaModeShared = eval.QuotaModeShared
+	QuotaModePerApp = eval.QuotaModePerApp
 
 	ActionWarn      = eval.ActionWarn
 	ActionSoftBlock = eval.ActionSoftBlock
@@ -37,18 +39,20 @@ const (
 // Pure-Go types re-exported as aliases so both server and agent share a single evaluator implementation
 // without linking SQLite into yueguard-agent.
 type (
-	TargetType        = eval.TargetType
-	RuleTarget        = eval.RuleTarget
-	RuleAction        = eval.RuleAction
-	Decision          = eval.Decision
-	DailyQuotaRule    = eval.DailyQuotaRule
-	SessionLimitRule  = eval.SessionLimitRule
-	ScheduleBlockRule = eval.ScheduleBlockRule
-	AppBlockRule      = eval.AppBlockRule
-	WhitelistRule     = eval.WhitelistRule
-	EvalInput         = eval.EvalInput
-	EvalResult        = eval.EvalResult
-	DaySlice          = eval.DaySlice
+	TargetType         = eval.TargetType
+	RuleTarget         = eval.RuleTarget
+	RuleAction         = eval.RuleAction
+	QuotaMode          = eval.QuotaMode
+	EffectiveDateRange = eval.EffectiveDateRange
+	TimeWindow         = eval.TimeWindow
+	Decision           = eval.Decision
+	AllowlistRule      = eval.AllowlistRule
+	BlocklistRule      = eval.BlocklistRule
+	DailyQuotaRule     = eval.DailyQuotaRule
+	SessionLimitRule   = eval.SessionLimitRule
+	EvalInput          = eval.EvalInput
+	EvalResult         = eval.EvalResult
+	DaySlice           = eval.DaySlice
 )
 
 var (
