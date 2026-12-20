@@ -2,6 +2,7 @@ package com.yueguard.android.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,9 +22,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -31,12 +37,19 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.yueguard.android.engine.EffectiveDateRange
 import com.yueguard.android.engine.PolicyEvaluator
 import com.yueguard.android.engine.RuleDateStatus
@@ -256,10 +269,10 @@ fun formatRuleDateRangeBadge(dr: EffectiveDateRange, todayDate: String = LocalDa
     return "临时 $range$statusSuffix"
 }
 
-fun formatRuleSummary(
+fun formatRuleTitleAndMeta(
     rule: PolicyRule,
     resolveAppName: (String) -> String,
-): String {
+): Pair<String, String> {
     val payload = rule.payload
     val target = runCatching { PolicyEvaluator.parseRuleTarget(payload) }.getOrNull()
     val targetLabel = when (target?.type) {
@@ -268,20 +281,21 @@ fun formatRuleSummary(
         TargetType.PACKAGES -> {
             val pkgs = target.packages
             val names = pkgs.take(3).map { resolveAppName(it) }
-            if (pkgs.size > 3) "${names.joinToString("、")} 等${pkgs.size}个应用" else names.joinToString("、")
+            if (pkgs.size > 3) "${names.joinToString("、")} 等${pkgs.size}个" else names.joinToString("、")
         }
-        TargetType.APP_GROUP -> if (target.value.isNotBlank()) "应用分组 (${target.value})" else "应用分组"
+        TargetType.APP_GROUP -> if (target.value.isNotBlank()) "分组 ${target.value}" else "应用分组"
         null -> "未指定应用"
     }
 
     val customLabel = (payload["label"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         .ifEmpty { (payload["reason"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty() }
-    val header = if (customLabel.isNotEmpty()) "$customLabel · $targetLabel" else targetLabel
+    val title = if (customLabel.isNotEmpty()) customLabel else targetLabel
+    val targetPrefix = if (customLabel.isNotEmpty()) "$targetLabel · " else ""
 
     val action = formatRuleActionLabel((payload["action"] as? JsonPrimitive)?.contentOrNull)
     val actionSuffix = if (action.isNotBlank()) " · $action" else ""
 
-    return when (rule.ruleType) {
+    val meta = when (rule.ruleType) {
         RuleTypes.ALLOWLIST -> {
             val tw = runCatching { PolicyEvaluator.parseOptionalTimeWindow(payload) }.getOrNull()
             val timePart = when {
@@ -290,8 +304,8 @@ fun formatRuleSummary(
                 else -> "${formatWeekdaysLabel(tw.daysOfWeek)} 全天"
             }
             val bypass = (payload["bypass_quotas"] as? JsonPrimitive)?.contentOrNull != "false"
-            val quotaPart = if (bypass) "免除时长限额" else "仍受限额约束"
-            "$header · $timePart · $quotaPart"
+            val quotaPart = if (bypass) "免限额" else "受限额"
+            "$targetPrefix$timePart · $quotaPart"
         }
         RuleTypes.BLOCKLIST -> {
             val tw = runCatching { PolicyEvaluator.parseOptionalTimeWindow(payload) }.getOrNull()
@@ -300,7 +314,7 @@ fun formatRuleSummary(
                 tw.hasTimeWindow -> "${formatWeekdaysLabel(tw.daysOfWeek)} ${tw.startLocalTime}–${tw.endLocalTime}"
                 else -> "${formatWeekdaysLabel(tw.daysOfWeek)} 全天"
             }
-            "$header · $timePart$actionSuffix"
+            "$targetPrefix$timePart$actionSuffix"
         }
         RuleTypes.DAILY_QUOTA -> {
             val rawWd = (payload["weekday_limit_sec"] as? JsonPrimitive)?.longOrNull
@@ -310,22 +324,31 @@ fun formatRuleSummary(
             val wd = rawWd ?: rawWe ?: fallback ?: 0L
             val we = rawWe ?: rawWd ?: fallback ?: 0L
             val modeLabel = if ((payload["quota_mode"] as? JsonPrimitive)?.contentOrNull == "per_app") {
-                "独立配额"
+                "独立"
             } else {
-                "统一配额"
+                "统一"
             }
             val days = runCatching { PolicyEvaluator.parseOptionalDaysOfWeek(payload) }.getOrDefault(emptyList())
             val daySuffix = if (days.isNotEmpty() && days.size < 7) " · ${formatWeekdaysLabel(days)}" else ""
-            "$header · $modeLabel · 工作日 ${formatDurationSec(wd)} / 周末 ${formatDurationSec(we)}$daySuffix$actionSuffix"
+            "$targetPrefix$modeLabel · 工作日 ${formatDurationSec(wd)} / 周末 ${formatDurationSec(we)}$daySuffix$actionSuffix"
         }
         RuleTypes.SESSION_LIMIT -> {
             val max = (payload["max_continuous_sec"] as? JsonPrimitive)?.longOrNull ?: 0L
             val cd = (payload["cooldown_sec"] as? JsonPrimitive)?.longOrNull ?: 0L
             val cdPart = if (cd > 0L) "，休息 ${formatDurationSec(cd)}" else ""
-            "$header · 单次 ${formatDurationSec(max)}$cdPart$actionSuffix"
+            "${targetPrefix}单次 ${formatDurationSec(max)}$cdPart$actionSuffix"
         }
-        else -> header
+        else -> if (customLabel.isNotEmpty()) targetLabel else ""
     }
+    return title to meta
+}
+
+fun formatRuleSummary(
+    rule: PolicyRule,
+    resolveAppName: (String) -> String,
+): String {
+    val (title, meta) = formatRuleTitleAndMeta(rule, resolveAppName)
+    return if (meta.isNotBlank()) "$title · $meta" else title
 }
 
 fun formatUnlockStatusLabel(status: String): String = when (status.lowercase()) {
@@ -595,4 +618,153 @@ fun OfflineUnlockDialog(
             }
         },
     )
+}
+
+@Composable
+fun DragGripHandle(modifier: Modifier = Modifier) {
+    val dotColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+    Box(
+        modifier = modifier
+            .size(width = 22.dp, height = 32.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(modifier = Modifier.size(width = 10.dp, height = 16.dp)) {
+            val radius = 1.5.dp.toPx()
+            val cols = listOf(size.width * 0.25f, size.width * 0.75f)
+            val rows = listOf(size.height * 0.18f, size.height * 0.50f, size.height * 0.82f)
+            rows.forEach { y ->
+                cols.forEach { x ->
+                    drawCircle(
+                        color = dotColor,
+                        radius = radius,
+                        center = Offset(x, y),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun <T> DraggableReorderableColumn(
+    items: List<T>,
+    keyOf: (T) -> String,
+    dragEnabled: Boolean,
+    itemSpacing: Dp = 8.dp,
+    onReorderCommit: (List<T>) -> Unit,
+    itemContent: @Composable (item: T, isDragging: Boolean, dragHandleModifier: Modifier) -> Unit,
+) {
+    val haptics = LocalHapticFeedback.current
+    val spacingPx = with(LocalDensity.current) { itemSpacing.toPx() }
+
+    var draftItems by remember { mutableStateOf(items) }
+    var draggingKey by remember { mutableStateOf<String?>(null) }
+    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+    var dragStartKeys by remember { mutableStateOf<List<String>>(emptyList()) }
+    val itemHeights = remember { mutableStateMapOf<String, Float>() }
+
+    LaunchedEffect(items, draggingKey) {
+        if (draggingKey == null) {
+            draftItems = items
+        }
+    }
+
+    val currentOnCommit by rememberUpdatedState(onReorderCommit)
+    val currentKeyOf by rememberUpdatedState(keyOf)
+    val currentDragEnabled by rememberUpdatedState(dragEnabled)
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(itemSpacing),
+    ) {
+        draftItems.forEach { item ->
+            val itemKey = keyOf(item)
+            key(itemKey) {
+                val isDragging = draggingKey == itemKey
+                val handleModifier = if (dragEnabled) {
+                    Modifier.pointerInput(itemKey) {
+                        detectVerticalDragGestures(
+                            onDragStart = {
+                                if (!currentDragEnabled) return@detectVerticalDragGestures
+                                draggingKey = itemKey
+                                dragOffsetY = 0f
+                                dragStartKeys = draftItems.map { currentKeyOf(it) }
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            },
+                            onVerticalDrag = { change, dragAmount ->
+                                if (draggingKey != itemKey) return@detectVerticalDragGestures
+                                change.consume()
+                                dragOffsetY += dragAmount
+
+                                val list = draftItems
+                                val idx = list.indexOfFirst { currentKeyOf(it) == itemKey }
+                                if (idx < 0) return@detectVerticalDragGestures
+                                val currentH = itemHeights[itemKey] ?: 0f
+
+                                if (dragOffsetY > 0f && idx < list.lastIndex) {
+                                    val nextKey = currentKeyOf(list[idx + 1])
+                                    val step = (itemHeights[nextKey] ?: currentH) + spacingPx
+                                    if (step > 0f && dragOffsetY > step * 0.5f) {
+                                        val mutable = list.toMutableList()
+                                        val moved = mutable.removeAt(idx)
+                                        mutable.add(idx + 1, moved)
+                                        draftItems = mutable
+                                        dragOffsetY -= step
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                } else if (dragOffsetY < 0f && idx > 0) {
+                                    val prevKey = currentKeyOf(list[idx - 1])
+                                    val step = (itemHeights[prevKey] ?: currentH) + spacingPx
+                                    if (step > 0f && dragOffsetY < -step * 0.5f) {
+                                        val mutable = list.toMutableList()
+                                        val moved = mutable.removeAt(idx)
+                                        mutable.add(idx - 1, moved)
+                                        draftItems = mutable
+                                        dragOffsetY += step
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                }
+                            },
+                            onDragEnd = {
+                                val finalItems = draftItems
+                                val finalKeys = finalItems.map { currentKeyOf(it) }
+                                val changed = dragStartKeys.isNotEmpty() && finalKeys != dragStartKeys
+                                draggingKey = null
+                                dragOffsetY = 0f
+                                dragStartKeys = emptyList()
+                                if (changed) {
+                                    currentOnCommit(finalItems)
+                                }
+                            },
+                            onDragCancel = {
+                                draggingKey = null
+                                dragOffsetY = 0f
+                                dragStartKeys = emptyList()
+                                draftItems = items
+                            },
+                        )
+                    }
+                } else {
+                    Modifier
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .zIndex(if (isDragging) 1f else 0f)
+                        .graphicsLayer {
+                            translationY = if (isDragging) dragOffsetY else 0f
+                            scaleX = if (isDragging) 1.02f else 1f
+                            scaleY = if (isDragging) 1.02f else 1f
+                            shadowElevation = if (isDragging) 12f else 0f
+                        }
+                        .onSizeChanged { size ->
+                            itemHeights[itemKey] = size.height.toFloat()
+                        },
+                ) {
+                    itemContent(item, isDragging, handleModifier)
+                }
+            }
+        }
+    }
 }

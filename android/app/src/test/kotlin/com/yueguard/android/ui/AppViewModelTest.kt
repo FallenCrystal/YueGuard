@@ -967,5 +967,18 @@ class AppViewModelTest {
             vm2.dispose()
         }
     }
+
+    @Test
+    fun computeDescendingPrioritiesReturnsStrictlyDescendingPositiveValues() {
+        assertEquals(emptyList<Int>(), computeDescendingPriorities(0))
+        assertEquals(listOf(10), computeDescendingPriorities(1))
+        assertEquals(listOf(30, 20, 10), computeDescendingPriorities(3))
+
+        val many = computeDescendingPriorities(105)
+        assertEquals(105, many.size)
+        assertEquals(105, many.first())
+        assertEquals(1, many.last())
+        assertTrue(many.zipWithNext().all { (a, b) -> a > b })
+    }
 }
 

@@ -997,7 +997,17 @@ class AppViewModel(
     }
 
     fun selectDevice(deviceId: String) {
-        _state.update { it.copy(selectedDeviceId = deviceId) }
+        _state.update { cur ->
+            if (cur.selectedDeviceId == deviceId) {
+                cur
+            } else {
+                cur.copy(
+                    selectedDeviceId = deviceId,
+                    usageSummary = null,
+                    selectedDevicePolicy = if (cur.selectedDevicePolicy?.deviceId == deviceId) cur.selectedDevicePolicy else null,
+                )
+            }
+        }
         loadDeviceAnalyticsAndPolicy(deviceId, _state.value.selectedPeriod)
     }
 
@@ -1019,9 +1029,10 @@ class AppViewModel(
                 Triple(summary, (policyRes as? PolicyFetchResult.Updated)?.bundle, appsRes?.apps)
             }.onSuccess { (summary, policy, apps) ->
                 _state.update { cur ->
+                    val stillSelected = cur.selectedDeviceId == deviceId
                     cur.copy(
-                        usageSummary = summary,
-                        selectedDevicePolicy = policy ?: cur.selectedDevicePolicy,
+                        usageSummary = if (stillSelected) summary else cur.usageSummary,
+                        selectedDevicePolicy = if (stillSelected) (policy ?: cur.selectedDevicePolicy) else cur.selectedDevicePolicy,
                         deviceAppsByDevice = if (apps != null) {
                             cur.deviceAppsByDevice + (deviceId to apps)
                         } else {
@@ -1172,31 +1183,161 @@ class AppViewModel(
         }
     }
 
-    fun createPolicyRule(deviceId: String, request: CreatePolicyRuleRequest) {
+    fun createPolicyRule(
+        deviceId: String,
+        request: CreatePolicyRuleRequest,
+        orderedRuleIds: List<String>? = null,
+    ) {
         if (guardianAccessToken.isBlank()) return
         scope.launch {
-            runCatching { withGuardianAuth { tok -> client.createPolicyRule(tok, deviceId, request) } }
-                .onSuccess {
-                    _state.update { it.copy(statusMessage = "规则已创建", errorMessage = null) }
-                    loadDeviceAnalyticsAndPolicy(deviceId)
+            runCatching {
+                val existingRules = _state.value.selectedDevicePolicy?.rules.orEmpty()
+                val existingById = existingRules.associateBy { it.canonicalId }
+                if (orderedRuleIds != null && orderedRuleIds.contains(NEW_RULE_PLACEHOLDER_ID)) {
+                    val priorities = computeDescendingPriorities(orderedRuleIds.size)
+                    val newPriority = priorities[orderedRuleIds.indexOf(NEW_RULE_PLACEHOLDER_ID)]
+                    orderedRuleIds.forEachIndexed { idx, id ->
+                        if (id == NEW_RULE_PLACEHOLDER_ID) return@forEachIndexed
+                        val existing = existingById[id] ?: return@forEachIndexed
+                        val targetPriority = priorities[idx]
+                        if (existing.priority != targetPriority) {
+                            withGuardianAuth { tok ->
+                                client.updatePolicyRule(
+                                    tok,
+                                    deviceId,
+                                    existing.canonicalId,
+                                    UpdatePolicyRuleRequest(
+                                        moduleId = existing.moduleId,
+                                        ruleType = existing.ruleType,
+                                        schemaVersion = existing.schemaVersion,
+                                        enabled = existing.enabled,
+                                        priority = targetPriority,
+                                        payload = existing.payload,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    withGuardianAuth { tok ->
+                        client.createPolicyRule(tok, deviceId, request.copy(priority = newPriority))
+                    }
+                } else {
+                    withGuardianAuth { tok -> client.createPolicyRule(tok, deviceId, request) }
                 }
-                .onFailure { err ->
-                    _state.update { it.copy(errorMessage = formatFriendlyError(err, "创建规则失败")) }
-                }
+            }.onSuccess {
+                _state.update { it.copy(statusMessage = "规则已创建", errorMessage = null) }
+                loadDeviceAnalyticsAndPolicy(deviceId)
+            }.onFailure { err ->
+                _state.update { it.copy(errorMessage = formatFriendlyError(err, "创建规则失败")) }
+                loadDeviceAnalyticsAndPolicy(deviceId)
+            }
         }
     }
 
-    fun updatePolicyRule(deviceId: String, ruleId: String, request: UpdatePolicyRuleRequest) {
+    fun updatePolicyRule(
+        deviceId: String,
+        ruleId: String,
+        request: UpdatePolicyRuleRequest,
+        orderedRuleIds: List<String>? = null,
+    ) {
         if (guardianAccessToken.isBlank()) return
         scope.launch {
-            runCatching { withGuardianAuth { tok -> client.updatePolicyRule(tok, deviceId, ruleId, request) } }
-                .onSuccess {
-                    _state.update { it.copy(statusMessage = "规则已更新", errorMessage = null) }
-                    loadDeviceAnalyticsAndPolicy(deviceId)
+            runCatching {
+                val existingRules = _state.value.selectedDevicePolicy?.rules.orEmpty()
+                val existingById = existingRules.associateBy { it.canonicalId }
+                if (orderedRuleIds != null && orderedRuleIds.contains(ruleId)) {
+                    val priorities = computeDescendingPriorities(orderedRuleIds.size)
+                    val targetEditedPriority = priorities[orderedRuleIds.indexOf(ruleId)]
+                    orderedRuleIds.forEachIndexed { idx, id ->
+                        if (id == ruleId) return@forEachIndexed
+                        val existing = existingById[id] ?: return@forEachIndexed
+                        val targetPriority = priorities[idx]
+                        if (existing.priority != targetPriority) {
+                            withGuardianAuth { tok ->
+                                client.updatePolicyRule(
+                                    tok,
+                                    deviceId,
+                                    existing.canonicalId,
+                                    UpdatePolicyRuleRequest(
+                                        moduleId = existing.moduleId,
+                                        ruleType = existing.ruleType,
+                                        schemaVersion = existing.schemaVersion,
+                                        enabled = existing.enabled,
+                                        priority = targetPriority,
+                                        payload = existing.payload,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    withGuardianAuth { tok ->
+                        client.updatePolicyRule(tok, deviceId, ruleId, request.copy(priority = targetEditedPriority))
+                    }
+                } else {
+                    withGuardianAuth { tok -> client.updatePolicyRule(tok, deviceId, ruleId, request) }
                 }
-                .onFailure { err ->
-                    _state.update { it.copy(errorMessage = formatFriendlyError(err, "更新规则失败")) }
+            }.onSuccess {
+                _state.update { it.copy(statusMessage = "规则已更新", errorMessage = null) }
+                loadDeviceAnalyticsAndPolicy(deviceId)
+            }.onFailure { err ->
+                _state.update { it.copy(errorMessage = formatFriendlyError(err, "更新规则失败")) }
+                loadDeviceAnalyticsAndPolicy(deviceId)
+            }
+        }
+    }
+
+    fun reorderPolicyRules(deviceId: String, orderedRules: List<PolicyRule>) {
+        if (guardianAccessToken.isBlank() || orderedRules.isEmpty()) return
+        val priorities = computeDescendingPriorities(orderedRules.size)
+        val priorityById = orderedRules.mapIndexed { idx, r -> r.canonicalId to priorities[idx] }.toMap()
+        val changed = orderedRules.mapIndexedNotNull { idx, r ->
+            val nextPrio = priorities[idx]
+            if (r.priority != nextPrio) r to nextPrio else null
+        }
+        if (changed.isEmpty()) return
+
+        // Optimistically reflect new order locally so drag-and-drop never flickers back.
+        _state.update { cur ->
+            val bundle = cur.selectedDevicePolicy
+            if (bundle == null || bundle.deviceId != deviceId) {
+                cur
+            } else {
+                cur.copy(
+                    selectedDevicePolicy = bundle.copy(
+                        rules = bundle.rules.map { r ->
+                            val nextPrio = priorityById[r.canonicalId]
+                            if (nextPrio != null) r.copy(priority = nextPrio) else r
+                        },
+                    ),
+                )
+            }
+        }
+
+        scope.launch {
+            runCatching {
+                changed.forEach { (rule, nextPrio) ->
+                    withGuardianAuth { tok ->
+                        client.updatePolicyRule(
+                            tok,
+                            deviceId,
+                            rule.canonicalId,
+                            UpdatePolicyRuleRequest(
+                                moduleId = rule.moduleId,
+                                ruleType = rule.ruleType,
+                                schemaVersion = rule.schemaVersion,
+                                enabled = rule.enabled,
+                                priority = nextPrio,
+                                payload = rule.payload,
+                            ),
+                        )
+                    }
                 }
+            }.onSuccess {
+                loadDeviceAnalyticsAndPolicy(deviceId)
+            }.onFailure { err ->
+                _state.update { it.copy(errorMessage = formatFriendlyError(err, "调整优先级失败")) }
+                loadDeviceAnalyticsAndPolicy(deviceId)
+            }
         }
     }
 
@@ -1286,4 +1427,16 @@ class AppViewModel(
         }
         return err.message?.takeIf { it.isNotBlank() }?.let { "$fallback：$it" } ?: fallback
     }
+}
+
+internal const val NEW_RULE_PLACEHOLDER_ID: String = "__new_rule_placeholder__"
+
+/**
+ * Computes strictly descending positive integer priorities matching the visual order
+ * (index 0 = highest priority). Uses steps of 10 up to 100 rules so values stay within 1..1000.
+ */
+internal fun computeDescendingPriorities(count: Int): List<Int> {
+    if (count <= 0) return emptyList()
+    val step = if (count <= 100) 10 else 1
+    return List(count) { idx -> (count - idx) * step }
 }
