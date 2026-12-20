@@ -1,9 +1,11 @@
 package com.yueguard.android.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -53,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.yueguard.android.engine.GateState
+import com.yueguard.android.guard.GuardCoordinator
 import com.yueguard.android.guard.GuardKeepAliveService
 import com.yueguard.android.guard.PinVerifyUiResult
 import kotlinx.coroutines.launch
@@ -78,11 +81,20 @@ fun GuardedScreen(
     var hasNotifPermission by remember {
         mutableStateOf(GuardKeepAliveService.hasNotificationPermission(context))
     }
+    var isIgnoringBatteryOpt by remember {
+        mutableStateOf(isIgnoringBatteryOptimizations(context))
+    }
+    var a11yEnabledInSettings by remember {
+        mutableStateOf(GuardCoordinator.isAccessibilityEnabledInSettings(context))
+    }
+    val isColorOsFamily = remember { isColorOsDevice() }
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasNotifPermission = GuardKeepAliveService.hasNotificationPermission(context)
+                isIgnoringBatteryOpt = isIgnoringBatteryOptimizations(context)
+                a11yEnabledInSettings = GuardCoordinator.isAccessibilityEnabledInSettings(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -113,6 +125,8 @@ fun GuardedScreen(
                         onClick = {
                             viewModel.refreshGuardedPermissions()
                             hasNotifPermission = GuardKeepAliveService.hasNotificationPermission(context)
+                            isIgnoringBatteryOpt = isIgnoringBatteryOptimizations(context)
+                            a11yEnabledInSettings = GuardCoordinator.isAccessibilityEnabledInSettings(context)
                         },
                     ) {
                         Icon(Icons.Filled.Refresh, contentDescription = "刷新")
@@ -274,6 +288,13 @@ fun GuardedScreen(
                                     runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
                                 },
                             )
+                            if (!snap.permissions.accessibility && a11yEnabledInSettings) {
+                                Text(
+                                    text = "系统设置中已勾选无障碍，但服务未运行（可能被系统回收），请关闭后重新开启。",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
                             PermissionRow(
                                 name = "悬浮窗权限",
                                 granted = snap.permissions.overlay,
@@ -285,6 +306,13 @@ fun GuardedScreen(
                                         )
                                         context.startActivity(intent)
                                     }
+                                },
+                            )
+                            PermissionRow(
+                                name = "忽略电池优化",
+                                granted = isIgnoringBatteryOpt,
+                                onGrantClick = {
+                                    openBatteryOptimizationSettings(context)
                                 },
                             )
                         }
@@ -347,6 +375,31 @@ fun GuardedScreen(
                                 checked = uiState.hideFromRecents,
                                 onCheckedChange = { enabled -> viewModel.setHideFromRecents(enabled) },
                             )
+                            if (isColorOsFamily) {
+                                Card(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    ),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Text(
+                                            text = "ColorOS 后台保活建议",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        )
+                                        Text(
+                                            text = "请在系统设置中：① 允许「完全允许后台行为 / 不优化」；② 开启「自启动」；③ 允许「后台弹出界面」；④ 在多任务界面「锁定」月宝守护。",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -486,4 +539,25 @@ private fun PermissionRow(
             )
         }
     }
+}
+
+private fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+    val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+    return runCatching { pm.isIgnoringBatteryOptimizations(context.packageName) }.getOrDefault(false)
+}
+
+private fun openBatteryOptimizationSettings(context: Context) {
+    val direct = Intent(
+        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+        Uri.parse("package:${context.packageName}"),
+    )
+    if (runCatching { context.startActivity(direct) }.isSuccess) return
+    runCatching { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+}
+
+private fun isColorOsDevice(): Boolean {
+    val manufacturer = Build.MANUFACTURER.orEmpty().lowercase()
+    val brand = Build.BRAND.orEmpty().lowercase()
+    val keywords = listOf("oppo", "oneplus", "realme")
+    return keywords.any { manufacturer.contains(it) || brand.contains(it) }
 }

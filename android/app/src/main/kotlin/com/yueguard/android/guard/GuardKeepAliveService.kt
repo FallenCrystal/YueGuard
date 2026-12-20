@@ -49,7 +49,56 @@ object GuardedVisibilityPolicy {
         paired: Boolean,
         hideFromRecentsEnabled: Boolean,
     ): Boolean = isGuardedMode && paired && hideFromRecentsEnabled
+
+    fun resolveNotificationContent(snapshot: GuardUiSnapshot?): KeepAliveNotificationContent {
+        if (snapshot == null || !snapshot.paired) {
+            return KeepAliveNotificationContent(
+                title = "月宝守护运行中",
+                text = "正在等待守护状态同步",
+            )
+        }
+        val perms = snapshot.permissions
+        if (!perms.accessibility || !perms.usageStats || !perms.overlay) {
+            val missing = buildList {
+                if (!perms.accessibility) add("无障碍服务")
+                if (!perms.usageStats) add("使用情况访问")
+                if (!perms.overlay) add("悬浮窗")
+            }.joinToString("、")
+            return KeepAliveNotificationContent(
+                title = "月宝守护监测未就绪",
+                text = "缺少：$missing，请打开应用重新开启",
+            )
+        }
+        if (snapshot.presenceState == com.yueguard.android.net.PresenceStates.PAUSED) {
+            return KeepAliveNotificationContent(
+                title = "月宝守护已暂停",
+                text = "家长已临时暂停管控",
+            )
+        }
+        if (snapshot.gateState == com.yueguard.android.engine.GateState.STANDBY_SILENT) {
+            return KeepAliveNotificationContent(
+                title = "月宝守护待机中",
+                text = "屏幕休眠期间已暂停联网",
+            )
+        }
+        return if (snapshot.wsConnected) {
+            KeepAliveNotificationContent(
+                title = "月宝守护运行中",
+                text = "在线守护中 · 拦截与统计已就绪",
+            )
+        } else {
+            KeepAliveNotificationContent(
+                title = "月宝守护离线运行中",
+                text = "本地拦截与统计已就绪 · 暂未连接服务器",
+            )
+        }
+    }
 }
+
+data class KeepAliveNotificationContent(
+    val title: String,
+    val text: String,
+)
 
 /**
  * Applies `ActivityManager.AppTask.setExcludeFromRecents(...)` safely across API 26+.
@@ -83,12 +132,16 @@ class GuardKeepAliveService : Service() {
             guardedPaired = GuardedVisibilityPolicy.isGuardedPaired(settings, creds, gSession),
         )
         if (!active) {
+            isRunning = false
             stopForegroundAndSelf()
             return START_NOT_STICKY
         }
 
         ensureNotificationChannel()
-        val notification = buildNotification()
+        val content = GuardedVisibilityPolicy.resolveNotificationContent(
+            GuardServiceLocator.coordinator?.uiState?.value
+        )
+        val notification = buildNotification(this, content)
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         } else {
@@ -98,13 +151,16 @@ class GuardKeepAliveService : Service() {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
         }.isSuccess
         if (!started) {
+            isRunning = false
             stopSelf()
             return START_NOT_STICKY
         }
+        isRunning = true
         return START_STICKY
     }
 
     override fun onDestroy() {
+        isRunning = false
         runCatching {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         }
@@ -119,51 +175,15 @@ class GuardKeepAliveService : Service() {
     }
 
     private fun ensureNotificationChannel() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            getString(R.string.keep_alive_channel_name),
-            NotificationManager.IMPORTANCE_LOW,
-        ).apply {
-            description = getString(R.string.keep_alive_channel_description)
-            setShowBadge(false)
-            enableLights(false)
-            enableVibration(false)
-        }
-        nm.createNotificationChannel(channel)
-    }
-
-    private fun buildNotification(): Notification {
-        val openAppIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val contentPendingIntent = PendingIntent.getActivity(
-            this,
-            0,
-            openAppIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification_shield)
-            .setContentTitle(getString(R.string.keep_alive_notification_title))
-            .setContentText(getString(R.string.keep_alive_notification_text))
-            .setOngoing(true)
-            .setAutoCancel(false)
-            .setShowWhen(false)
-            .setOnlyAlertOnce(true)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .setContentIntent(contentPendingIntent)
-            .build()
+        ensureNotificationChannel(this)
     }
 
     companion object {
         const val CHANNEL_ID = "yueguard_keep_alive"
         const val NOTIFICATION_ID = 1001
+
+        @Volatile
+        private var isRunning: Boolean = false
 
         fun hasNotificationPermission(context: Context): Boolean {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
@@ -171,6 +191,64 @@ class GuardKeepAliveService : Service() {
                 context,
                 Manifest.permission.POST_NOTIFICATIONS,
             ) == PackageManager.PERMISSION_GRANTED
+        }
+
+        private fun ensureNotificationChannel(context: Context) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                context.getString(R.string.keep_alive_channel_name),
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = context.getString(R.string.keep_alive_channel_description)
+                setShowBadge(false)
+                enableLights(false)
+                enableVibration(false)
+            }
+            nm.createNotificationChannel(channel)
+        }
+
+        private fun buildNotification(
+            context: Context,
+            content: KeepAliveNotificationContent,
+        ): Notification {
+            val openAppIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val contentPendingIntent = PendingIntent.getActivity(
+                context,
+                0,
+                openAppIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            return NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification_shield)
+                .setContentTitle(content.title)
+                .setContentText(content.text)
+                .setOngoing(true)
+                .setAutoCancel(false)
+                .setShowWhen(false)
+                .setOnlyAlertOnce(true)
+                .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+                .setContentIntent(contentPendingIntent)
+                .build()
+        }
+
+        fun updateNotificationIfRunning(context: Context, snapshot: GuardUiSnapshot) {
+            if (!isRunning) return
+            val appCtx = context.applicationContext
+            if (!hasNotificationPermission(appCtx)) return
+            runCatching {
+                ensureNotificationChannel(appCtx)
+                val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                val content = GuardedVisibilityPolicy.resolveNotificationContent(snapshot)
+                nm.notify(NOTIFICATION_ID, buildNotification(appCtx, content))
+            }
         }
 
         fun sync(context: Context, enabled: Boolean, guardedPaired: Boolean) {
@@ -181,6 +259,7 @@ class GuardKeepAliveService : Service() {
                     ContextCompat.startForegroundService(appCtx, intent)
                 }
             } else {
+                isRunning = false
                 runCatching {
                     appCtx.stopService(intent)
                 }

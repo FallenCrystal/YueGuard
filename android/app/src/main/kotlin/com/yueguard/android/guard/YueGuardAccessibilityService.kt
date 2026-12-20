@@ -3,9 +3,13 @@ package com.yueguard.android.guard
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.Intent
+import android.os.PowerManager
+import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.inputmethod.InputMethodManager
+import com.yueguard.android.engine.Decision
 import com.yueguard.android.engine.EvalResult
+import com.yueguard.android.engine.GateState
 import java.lang.ref.WeakReference
 
 /**
@@ -48,11 +52,16 @@ class YueGuardAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         activeInstance = WeakReference(this)
         imePackages = loadEnabledImePackages()
+        maybeWakeFromStaleStandby()
         GuardServiceLocator.coordinator?.onAccessibilityConnected(true)
+        GuardServiceLocator.localStore?.let { store ->
+            GuardKeepAliveService.syncFromStore(this, store)
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        maybeWakeFromStaleStandby()
         val pkg = ForegroundWindowFilter.shouldProcess(
             eventType = event.eventType,
             packageName = event.packageName?.toString(),
@@ -72,25 +81,23 @@ class YueGuardAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        activeInstance = null
-        lastObservedPackage = null
-        GuardServiceLocator.coordinator?.onAccessibilityConnected(false)
+        clearActiveInstanceIfSelf()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
-        activeInstance = null
-        lastObservedPackage = null
-        GuardServiceLocator.coordinator?.onAccessibilityConnected(false)
+        clearActiveInstanceIfSelf()
         super.onDestroy()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        GuardServiceLocator.coordinator?.onClientTerminating("task_removed")
+        // Swiping away MainActivity from recents does NOT stop AccessibilityService or the guard
+        // process on Android/ColorOS. Checkpoint the active session without tearing down WS/timers.
+        GuardServiceLocator.coordinator?.checkpointActiveSession("task_removed")
         super.onTaskRemoved(rootIntent)
     }
 
-    fun enforceBlockOverlay(packageId: String, displayName: String, result: EvalResult) {
+    fun enforceBlockOverlay(packageId: String, displayName: String, result: EvalResult): Boolean {
         // Reset dedup cache so returning to the blocked app always triggers a fresh evaluation.
         lastObservedPackage = null
         val intent = LockShieldActivity.createIntent(
@@ -99,9 +106,45 @@ class YueGuardAccessibilityService : AccessibilityService() {
             displayName = displayName,
             result = result,
         )
-        try {
+        return try {
             startActivity(intent)
-        } catch (_: Exception) {
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to launch LockShieldActivity for $packageId", e)
+            // Only fall back to GLOBAL_ACTION_HOME when startActivity actually failed (avoids race
+            // when LockShieldActivity launches normally).
+            if (result.decision == Decision.HARD_BLOCK) {
+                runCatching { performGlobalAction(GLOBAL_ACTION_HOME) }
+            }
+            false
+        }
+    }
+
+    private fun clearActiveInstanceIfSelf() {
+        val current = activeInstance?.get()
+        if (current === this || current == null) {
+            activeInstance = null
+            lastObservedPackage = null
+            GuardServiceLocator.coordinator?.onAccessibilityConnected(false)
+        }
+    }
+
+    /**
+     * Self-heals missed ACTION_SCREEN_ON broadcasts (common after ColorOS freeze/restart):
+     * if the device is actively interactive and not in Doze while NetworkGate is stuck in
+     * STANDBY_SILENT, wake StandbyController without introducing any polling.
+     */
+    private fun maybeWakeFromStaleStandby() {
+        val coordinator = GuardServiceLocator.coordinator ?: return
+        val controller = GuardServiceLocator.standbyController ?: return
+        if (coordinator.uiState.value.gateState != GateState.STANDBY_SILENT &&
+            !controller.isStandbyOrEntering
+        ) {
+            return
+        }
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        if (pm.isInteractive && !pm.isDeviceIdleMode) {
+            controller.onScreenOn()
         }
     }
 
@@ -115,6 +158,8 @@ class YueGuardAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val TAG = "YueGuardA11y"
+
         @Volatile
         private var activeInstance: WeakReference<YueGuardAccessibilityService>? = null
 
@@ -126,8 +171,7 @@ class YueGuardAccessibilityService : AccessibilityService() {
 
         fun triggerBlockForCurrentApp(packageId: String, displayName: String, result: EvalResult): Boolean {
             val svc = activeInstance?.get() ?: return false
-            svc.enforceBlockOverlay(packageId, displayName, result)
-            return true
+            return svc.enforceBlockOverlay(packageId, displayName, result)
         }
     }
 }

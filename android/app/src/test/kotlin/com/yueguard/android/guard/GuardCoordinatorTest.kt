@@ -4437,5 +4437,104 @@ class GuardCoordinatorTest {
             coord.shutdown()
         }
     }
+
+    @Test
+    fun checkpointActiveSessionPersistsElapsedWithoutDoubleCountingOrStoppingTracking() = runTest {
+        val store = seedPairedStore(PolicyBundle(deviceId = "dev_test_001", policyVersion = 1))
+        val client = YueGuardClient({ server.url("/").toString().trimEnd('/') }, gate)
+        var nowUtcMs = 1_735_689_600_000L
+        var nowMonoMs = 10_000L
+        val clock = object : GuardClock {
+            override fun nowUtcMs(): Long = nowUtcMs
+            override fun monotonicElapsedMs(): Long = nowMonoMs
+            override fun timezoneOffsetMin(): Int = 0
+        }
+        val coord = GuardCoordinator(
+            localStore = store,
+            networkGate = gate,
+            client = client,
+            serverUrlProvider = { server.url("/").toString().trimEnd('/') },
+            scope = this,
+            clock = clock,
+            permissionChecker = {
+                com.yueguard.android.net.DevicePermissions(
+                    usageStats = true,
+                    overlay = true,
+                    accessibility = true,
+                )
+            },
+        )
+        try {
+            coord.onForegroundAppChanged("com.video.app", "Video", "video")
+            nowUtcMs += 30_000L
+            nowMonoMs += 30_000L
+
+            coord.checkpointActiveSession("task_removed")
+
+            val afterCheckpoint = store.loadUsageState()
+            assertEquals(30_000L, afterCheckpoint.dailyAppUsedMs["com.video.app"])
+            assertEquals("com.video.app", afterCheckpoint.activeSession?.packageId)
+            assertEquals(nowUtcMs, afterCheckpoint.activeSession?.startedAtUtcMs)
+            assertEquals(0L, afterCheckpoint.activeSession?.accumulatedMs)
+            val firstSessionId = store.loadOutbox().events.single().payload["session_id"]?.toString()
+
+            // Advance another 20s and switch apps -> total MUST be 50s (no double-counting!) with a new sessionId
+            nowUtcMs += 20_000L
+            nowMonoMs += 20_000L
+            coord.onForegroundAppChanged("com.other.app", "Other", "other")
+
+            val afterSwitch = store.loadUsageState()
+            assertEquals(50_000L, afterSwitch.dailyAppUsedMs["com.video.app"])
+            val sessionEvents = store.loadOutbox().events.filter { it.eventType == "usage_session_recorded" }
+            assertEquals(2, sessionEvents.size)
+            assertTrue(sessionEvents[1].payload["session_id"]?.toString() != firstSessionId)
+        } finally {
+            coord.shutdown()
+        }
+    }
+
+    @Test
+    fun onBlockFallbackRunsWhenAccessibilityServiceInactive() = runTest {
+        val bundle = PolicyBundle(
+            deviceId = "dev_test_001",
+            policyVersion = 2,
+            rules = listOf(
+                com.yueguard.android.net.PolicyRule(
+                    id = "r_block",
+                    ruleId = "r_block",
+                    moduleId = MODULE_ID_APP_USAGE,
+                    ruleType = "blocklist",
+                    enabled = true,
+                    priority = 100,
+                    payload = buildJsonObject {
+                        put("target", buildJsonObject {
+                            put("type", "package")
+                            put("value", "com.blocked.game")
+                        })
+                        put("action", "hard_block")
+                    },
+                )
+            ),
+        )
+        val store = seedPairedStore(bundle)
+        val client = YueGuardClient({ server.url("/").toString().trimEnd('/') }, gate)
+        var fallbackPkg: String? = null
+        val coord = GuardCoordinator(
+            localStore = store,
+            networkGate = gate,
+            client = client,
+            serverUrlProvider = { server.url("/").toString().trimEnd('/') },
+            scope = this,
+            clock = VirtualGuardClock(this),
+            onBlockFallback = { pkg, _, _ -> fallbackPkg = pkg },
+        )
+        try {
+            coord.onForegroundAppChanged("com.blocked.game", "Game", "games")
+            assertEquals("com.blocked.game", fallbackPkg)
+        } finally {
+            coord.shutdown()
+        }
+    }
 }
+
 

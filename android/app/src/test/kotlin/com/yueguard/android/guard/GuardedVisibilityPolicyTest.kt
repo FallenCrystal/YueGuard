@@ -2,9 +2,13 @@ package com.yueguard.android.guard
 
 import com.yueguard.android.engine.AppSettingsFile
 import com.yueguard.android.engine.CredentialsFile
+import com.yueguard.android.engine.GateState
 import com.yueguard.android.engine.GuardianSessionFile
+import com.yueguard.android.net.DevicePermissions
 import com.yueguard.android.net.GroupDto
+import com.yueguard.android.net.PresenceStates
 import com.yueguard.android.net.UserDto
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -70,5 +74,63 @@ class GuardedVisibilityPolicyTest {
         assertFalse(GuardedVisibilityPolicy.shouldExcludeFromRecents(true, false, true))
         assertFalse(GuardedVisibilityPolicy.shouldExcludeFromRecents(true, true, false))
         assertTrue(GuardedVisibilityPolicy.shouldExcludeFromRecents(true, true, true))
+    }
+
+    @Test
+    fun resolveNotificationContentReflectsActualGuardHealth() {
+        val allGranted = DevicePermissions(usageStats = true, overlay = true, accessibility = true)
+
+        val missingA11y = GuardedVisibilityPolicy.resolveNotificationContent(
+            GuardUiSnapshot(
+                paired = true,
+                permissions = allGranted.copy(accessibility = false),
+                wsConnected = true,
+            )
+        )
+        assertEquals("月宝守护监测未就绪", missingA11y.title)
+        assertTrue(missingA11y.text.contains("无障碍服务"))
+
+        val paused = GuardedVisibilityPolicy.resolveNotificationContent(
+            GuardUiSnapshot(
+                paired = true,
+                permissions = allGranted,
+                presenceState = PresenceStates.PAUSED,
+                wsConnected = false,
+            )
+        )
+        assertEquals("月宝守护已暂停", paused.title)
+
+        val standby = GuardedVisibilityPolicy.resolveNotificationContent(
+            GuardUiSnapshot(
+                paired = true,
+                permissions = allGranted,
+                gateState = GateState.STANDBY_SILENT,
+                wsConnected = false,
+            )
+        )
+        assertEquals("月宝守护待机中", standby.title)
+
+        val online = GuardedVisibilityPolicy.resolveNotificationContent(
+            GuardUiSnapshot(
+                paired = true,
+                permissions = allGranted,
+                gateState = GateState.ACTIVE_ONLINE,
+                presenceState = PresenceStates.ACTIVE,
+                wsConnected = true,
+            )
+        )
+        assertEquals("月宝守护运行中", online.title)
+        assertTrue(online.text.contains("在线守护中"))
+
+        val offline = GuardedVisibilityPolicy.resolveNotificationContent(
+            GuardUiSnapshot(
+                paired = true,
+                permissions = allGranted,
+                gateState = GateState.ACTIVE_ONLINE,
+                presenceState = PresenceStates.ACTIVE,
+                wsConnected = false,
+            )
+        )
+        assertEquals("月宝守护离线运行中", offline.title)
     }
 }

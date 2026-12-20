@@ -10,6 +10,8 @@ import com.yueguard.android.guard.AndroidUsageSource
 import com.yueguard.android.guard.GuardCoordinator
 import com.yueguard.android.guard.GuardKeepAliveService
 import com.yueguard.android.guard.GuardServiceLocator
+import com.yueguard.android.guard.GuardedVisibilityPolicy
+import com.yueguard.android.guard.LockShieldActivity
 import com.yueguard.android.guard.StandbyController
 import com.yueguard.android.guard.StandbyReceiver
 import com.yueguard.android.guard.UsageStatsCollector
@@ -18,6 +20,8 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.launch
 
 /**
  * Application entrypoint bootstrapping YueGuard's `LocalStore`, hard 3-state `NetworkGate`,
@@ -50,6 +54,11 @@ class YueGuardApp : Application() {
             exitInfoSource = exitInspector,
             permissionChecker = { GuardCoordinator.checkAndroidPermissions(this) },
             usageStatsCollector = usageCollector,
+            onBlockFallback = { packageId, displayName, result ->
+                runCatching {
+                    startActivity(LockShieldActivity.createIntent(this, packageId, displayName, result))
+                }
+            },
         )
 
         val standbyController = StandbyController(
@@ -69,6 +78,13 @@ class YueGuardApp : Application() {
 
         // Sync optional keep-alive foreground notification (strictly zero network I/O).
         GuardKeepAliveService.syncFromStore(this, localStore)
+        appScope.launch {
+            coordinator.uiState
+                .distinctUntilChangedBy { GuardedVisibilityPolicy.resolveNotificationContent(it) }
+                .collect { snapshot ->
+                    GuardKeepAliveService.updateNotificationIfRunning(this@YueGuardApp, snapshot)
+                }
+        }
 
         // Check PowerManager BEFORE calling startIfPaired(): if booted with screen OFF or in Doze,
         // synchronize StandbyController and enter STANDBY_SILENT immediately (strictly 0 network packets!).

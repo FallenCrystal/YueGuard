@@ -191,6 +191,7 @@ class GuardCoordinator(
     private val permissionChecker: () -> DevicePermissions = { DevicePermissions() },
     private val usageStatsCollector: UsageStatsCollector? = null,
     private val onBlockEnforced: (packageId: String, displayName: String, result: EvalResult) -> Unit = { _, _, _ -> },
+    private val onBlockFallback: (packageId: String, displayName: String, result: EvalResult) -> Unit = { _, _, _ -> },
     private val onWarnEnforced: (packageId: String, displayName: String, result: EvalResult) -> Unit = { _, _, _ -> },
     private val wsSessionFactory: (String, String, NetworkGate, CoroutineScope, DeviceWsCallbacks) -> DeviceWsSession =
         { url, token, gate, sc, cb -> DeviceWsSession(url, token, gate, sc, cb) },
@@ -408,6 +409,7 @@ class GuardCoordinator(
                 )
             )
         }
+        YueGuardAccessibilityService.resetLastObservedPackage()
         publishSnapshot()
     }
 
@@ -684,7 +686,9 @@ class GuardCoordinator(
         warnCallbackPayload?.let { (p, n, r) -> onWarnEnforced(p, n, r) }
         blockCallbackPayload?.let { (p, n, r) ->
             onBlockEnforced(p, n, r)
-            YueGuardAccessibilityService.triggerBlockForCurrentApp(p, n, r)
+            if (!YueGuardAccessibilityService.triggerBlockForCurrentApp(p, n, r)) {
+                onBlockFallback(p, n, r)
+            }
         }
 
         if ((urgentFlushNeeded || batchThresholdHit) && networkGate.state == GateState.ACTIVE_ONLINE) {
@@ -797,7 +801,9 @@ class GuardCoordinator(
         warnCallbackPayload?.let { (p, n, r) -> onWarnEnforced(p, n, r) }
         blockCallbackPayload?.let { (p, n, r) ->
             onBlockEnforced(p, n, r)
-            YueGuardAccessibilityService.triggerBlockForCurrentApp(p, n, r)
+            if (!YueGuardAccessibilityService.triggerBlockForCurrentApp(p, n, r)) {
+                onBlockFallback(p, n, r)
+            }
         }
 
         if (urgentFlushNeeded && networkGate.state == GateState.ACTIVE_ONLINE) {
@@ -1135,6 +1141,7 @@ class GuardCoordinator(
             pausedForegroundPackage = null
         }
         networkGate.enterStandbySilent()
+        YueGuardAccessibilityService.resetLastObservedPackage()
         publishSnapshot()
 
         synchronized(stateLock) {
@@ -1154,8 +1161,10 @@ class GuardCoordinator(
     suspend fun wakeFromStandby() {
         val wakeOnlineJob: Job
         val shouldConnect: Boolean
+        var shouldReevaluateActiveApp = false
         standbyMutex.withLock {
             networkGate.wakeToActive()
+            YueGuardAccessibilityService.resetLastObservedPackage()
             wakeOnlineJob = networkGate.snapshotStateAndJobs().onlineJob
             synchronized(stateLock) {
                 reconnectAttempt = 0
@@ -1164,7 +1173,8 @@ class GuardCoordinator(
                     pauseCommandSession = null
                 }
                 if (credentials.paired && presenceState == PresenceStates.STANDBY) {
-                    presenceState = PresenceStates.ACTIVE
+                    val perms = effectivePermissions()
+                    presenceState = if (perms.allGranted()) PresenceStates.ACTIVE else PresenceStates.PERMISSION_REVOKED
                 }
                 localStore.saveRuntimeMarker(
                     RuntimeMarkerFile(
@@ -1183,8 +1193,15 @@ class GuardCoordinator(
                         clock.monotonicElapsedMs(),
                         clock.timezoneOffsetMin(),
                     )
-                    if ((eval.decision == Decision.ALLOW || eval.decision == Decision.WARN) && eval.nextDeadlineSec > 0L) {
-                        armQuotaDeadlineLocked(eval.nextDeadlineSec)
+                    when (eval.decision) {
+                        Decision.ALLOW, Decision.WARN -> {
+                            if (eval.nextDeadlineSec > 0L) {
+                                armQuotaDeadlineLocked(eval.nextDeadlineSec)
+                            }
+                        }
+                        Decision.HARD_BLOCK, Decision.SOFT_BLOCK -> {
+                            shouldReevaluateActiveApp = true
+                        }
                     }
                 }
                 shouldConnect = credentials.paired &&
@@ -1194,6 +1211,9 @@ class GuardCoordinator(
             publishSnapshot()
         }
 
+        if (shouldReevaluateActiveApp) {
+            reevaluateActiveAppAfterPolicyChange()
+        }
         if (shouldConnect) {
             launchWakeSync(wakeOnlineJob)
         }
@@ -2349,14 +2369,19 @@ class GuardCoordinator(
             usageState = usageState.copy(permissions = perms)
             localStore.saveUsageState(usageState)
 
-            if (!changed || !credentials.paired || networkGate.state != GateState.ACTIVE_ONLINE) {
+            if (!credentials.paired || networkGate.state != GateState.ACTIVE_ONLINE) {
                 transitionPayload = null
             } else {
-                val ws = activeWsSession
-                if (ws != null && ws.isOpen) {
-                    val missing = perms.missingList()
-                    val toState = if (missing.isEmpty()) PresenceStates.ACTIVE else PresenceStates.PERMISSION_REVOKED
+                val missing = perms.missingList()
+                val toState = if (missing.isEmpty()) PresenceStates.ACTIVE else PresenceStates.PERMISSION_REVOKED
+                val stateChanged = presenceState != PresenceStates.PAUSED &&
+                    presenceState != PresenceStates.STANDBY &&
+                    presenceState != toState
+                if (presenceState != PresenceStates.PAUSED && presenceState != PresenceStates.STANDBY) {
                     presenceState = toState
+                }
+                val ws = activeWsSession
+                if ((changed || stateChanged) && ws != null && ws.isOpen && presenceState != PresenceStates.PAUSED) {
                     val seq = usageState.stateSeq + 1L
                     usageState = usageState.copy(stateSeq = seq)
                     localStore.saveUsageState(usageState)
@@ -2385,6 +2410,52 @@ class GuardCoordinator(
         }
     }
 
+    /**
+     * Checkpoints the active usage session durably without shutting down WebSocket or quota timers.
+     * Used when the UI task is removed from recents while AccessibilityService remains active.
+     */
+    fun checkpointActiveSession(@Suppress("UNUSED_PARAMETER") reason: String = "task_removed") {
+        val nowUtcMs = clock.nowUtcMs()
+        val nowMonoMs = clock.monotonicElapsedMs()
+        val tzMin = clock.timezoneOffsetMin()
+        var shouldFlush = false
+        synchronized(stateLock) {
+            if (!credentials.paired) return
+            rollLocalMidnightLocked(nowUtcMs, tzMin)
+            val active = usageState.activeSession
+            if (active != null) {
+                val elapsedMs = maxOf(0L, nowMonoMs - active.startedMonoMs) + active.accumulatedMs
+                if (elapsedMs > 0L) {
+                    appendUsageSessionLocked(
+                        session = active,
+                        endedAtUtcMs = nowUtcMs,
+                        durationMs = elapsedMs,
+                        terminationReason = "checkpoint_flush",
+                        monoMs = nowMonoMs,
+                    )
+                    // Rotate sessionId from now so subsequent finalization/checkpoints never double-count.
+                    usageState = usageState.copy(
+                        activeSession = active.copy(
+                            sessionId = "ses_${UUID.randomUUID()}",
+                            startedAtUtcMs = nowUtcMs,
+                            startedMonoMs = nowMonoMs,
+                            accumulatedMs = 0L,
+                            timezoneOffsetMin = tzMin,
+                        )
+                    )
+                }
+                localStore.saveUsageState(usageState)
+            }
+            shouldFlush = outbox.isNotEmpty() &&
+                networkGate.state == GateState.ACTIVE_ONLINE &&
+                presenceState != PresenceStates.PAUSED
+        }
+        publishSnapshot()
+        if (shouldFlush) {
+            launchBackgroundFlush()
+        }
+    }
+
     fun onClientTerminating(reason: String = "task_removed") {
         val nowUtcMs = clock.nowUtcMs()
         val nowMonoMs = clock.monotonicElapsedMs()
@@ -2407,6 +2478,7 @@ class GuardCoordinator(
             pauseCommandSession = null
             pausedForegroundPackage = null
         }
+        YueGuardAccessibilityService.resetLastObservedPackage()
         if (ws != null && ws.isOpen && networkGate.state != GateState.STANDBY_SILENT) {
             try {
                 ws.sendClientTerminating(reason, formatInstantUtc(nowUtcMs))
@@ -2466,7 +2538,9 @@ class GuardCoordinator(
             } catch (_: Throwable) {
                 false
             }
-            val a11yOk = YueGuardAccessibilityService.isServiceActive() || isAccessibilityEnabledInSettings(context)
+            // Do NOT OR with isAccessibilityEnabledInSettings(): ColorOS and other OEMs keep the
+            // Settings toggle ON even after killing/unbinding the AccessibilityService process.
+            val a11yOk = YueGuardAccessibilityService.isServiceActive()
             return DevicePermissions(
                 usageStats = usageOk,
                 overlay = overlayOk,
@@ -2474,7 +2548,7 @@ class GuardCoordinator(
             )
         }
 
-        private fun isAccessibilityEnabledInSettings(context: Context): Boolean {
+        fun isAccessibilityEnabledInSettings(context: Context): Boolean {
             return try {
                 val enabled = Settings.Secure.getString(
                     context.contentResolver,

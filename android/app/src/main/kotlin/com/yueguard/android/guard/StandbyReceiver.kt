@@ -187,6 +187,12 @@ class StandbyReceiver : BroadcastReceiver() {
             Intent.ACTION_SCREEN_ON -> {
                 controller?.onScreenOn()
             }
+            Intent.ACTION_USER_PRESENT -> {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (pm == null || pm.isInteractive) {
+                    controller?.onScreenOn()
+                }
+            }
             PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
                 val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
                 if (pm?.isDeviceIdleMode == true) {
@@ -218,6 +224,7 @@ class StandbyReceiver : BroadcastReceiver() {
         fun createDynamicIntentFilter(): IntentFilter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
             addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
         }
 
